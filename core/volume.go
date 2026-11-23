@@ -217,10 +217,10 @@ func Open(ctx context.Context, st store.Store, cfg Config) (*Volume, error) {
 	if err := v.loadDirs(ctx); err != nil {
 		return fail(err)
 	}
-	if err := v.recoverLocal(ctx); err != nil {
+	if err := v.recoverLocal(ctx, nil); err != nil {
 		return fail(err)
 	}
-	if err := v.catchUp(ctx); err != nil {
+	if err := v.catchUp(ctx, nil); err != nil {
 		return fail(err)
 	}
 	if err := ix.kvSet("inited", "1"); err != nil {

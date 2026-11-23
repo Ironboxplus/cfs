@@ -77,6 +77,13 @@ func (v *Volume) becomeWriter(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// The lease this volume handed back is the newest there is, at the epoch its
+	// index records, and it has no work of an earlier run: nobody has held the
+	// lease since (another writer writes a lease of a higher epoch before
+	// anything else), so the index is what the drive holds and nothing below needs
+	// listing. A wrong guess is stopped by checkLease before the first commit.
+	again := ok && l.Released && l.Writer == v.writerID && l.Epoch != 0 &&
+		l.Epoch == v.ix.kvUint("epoch") && !v.hasLocalWork()
 	held, err := v.acquire(ctx, l, ok)
 	if err != nil {
 		return err
@@ -99,14 +106,21 @@ func (v *Volume) becomeWriter(ctx context.Context) error {
 	if err := v.loadDirs(ctx); err != nil {
 		return fail(err)
 	}
-	if err := v.recoverLocal(ctx); err != nil {
-		return fail(err)
-	}
-	if err := v.catchUp(ctx); err != nil {
-		return fail(err)
-	}
-	if err := v.st.Mkdir(ctx, ""); err != nil && !errors.Is(err, store.ErrExists) {
-		return fail(err)
+	if !again {
+		// One listing of the log serves both.
+		refs, err := v.segRefs(ctx)
+		if err != nil {
+			return fail(err)
+		}
+		if err := v.recoverLocal(ctx, &refs); err != nil {
+			return fail(err)
+		}
+		if err := v.catchUp(ctx, &refs); err != nil {
+			return fail(err)
+		}
+		if err := v.st.Mkdir(ctx, ""); err != nil && !errors.Is(err, store.ErrExists) {
+			return fail(err)
+		}
 	}
 	v.dc.reset()
 	if v.stg.started.CompareAndSwap(false, true) {

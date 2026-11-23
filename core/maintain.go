@@ -557,7 +557,7 @@ func (v *Volume) compareWithDrive(ctx context.Context) ([]mismatch, error) {
 	}
 	defer sx.close()
 	sv := &Volume{cfg: v.cfg, st: v.st, log: v.log, ix: sx}
-	if err := sv.catchUp(ctx); err != nil {
+	if err := sv.catchUp(ctx, nil); err != nil {
 		return nil, err
 	}
 	if err := sx.backfillDirs(); err != nil {

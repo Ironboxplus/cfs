@@ -139,18 +139,30 @@ var errSegmentGone = errors.New("cfs: a log segment was deleted while it was bei
 // index that is behind the newest checkpoint is reloaded from it (the segments
 // before it may have been cleaned up), and so is one whose segment disappears
 // while it reads.
-func (v *Volume) catchUp(ctx context.Context) error {
+//
+// listed, if not nil, is a listing of the log made just before, which the first
+// attempt uses instead of listing again.
+func (v *Volume) catchUp(ctx context.Context, listed *[]metalog.Ref) error {
 	for attempt := 0; ; attempt++ {
-		err := v.catchUpOnce(ctx)
+		err := v.catchUpOnce(ctx, listed)
 		if errors.Is(err, errSegmentGone) && attempt < 3 {
+			listed = nil // the log has changed since it was listed
 			continue
 		}
 		return err
 	}
 }
 
-func (v *Volume) catchUpOnce(ctx context.Context) error {
-	refs, err := v.segRefs(ctx)
+// segRefsOr is listed when there is one, and the log's listing otherwise.
+func (v *Volume) segRefsOr(ctx context.Context, listed *[]metalog.Ref) ([]metalog.Ref, error) {
+	if listed != nil {
+		return *listed, nil
+	}
+	return v.segRefs(ctx)
+}
+
+func (v *Volume) catchUpOnce(ctx context.Context, listed *[]metalog.Ref) error {
+	refs, err := v.segRefsOr(ctx, listed)
 	if err != nil {
 		return err
 	}
@@ -280,7 +292,8 @@ func (v *Volume) reloadFromCheckpoint(ctx context.Context, cks []metalog.Ref) er
 
 // recoverLocal finishes what a crash of this process interrupted: a directory
 // move that was only half done, and log segments that were sealed locally.
-func (v *Volume) recoverLocal(ctx context.Context) error {
+// listed is as for catchUp.
+func (v *Volume) recoverLocal(ctx context.Context, listed *[]metalog.Ref) error {
 	if s, ok := v.ix.kvGet("dmv_intent"); ok {
 		var rec metalog.Record
 		if err := json.Unmarshal([]byte(s), &rec); err != nil {
@@ -323,7 +336,7 @@ func (v *Volume) recoverLocal(ctx context.Context) error {
 				rec.Path, rec.To, srcErr, dstErr)
 		}
 	}
-	refs, err := v.segRefs(ctx)
+	refs, err := v.segRefsOr(ctx, listed)
 	if err != nil {
 		return err
 	}
@@ -452,7 +465,7 @@ func (v *Volume) Refresh(ctx context.Context) error {
 		return nil
 	}
 	v.dc.reset()
-	return v.catchUp(ctx)
+	return v.catchUp(ctx, nil)
 }
 
 // Checkpoint uploads a snapshot of the index. Rebuilding then needs only that

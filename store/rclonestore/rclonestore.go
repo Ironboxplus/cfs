@@ -242,7 +242,15 @@ func (s *Store) Put(ctx context.Context, p string, src store.Source, o store.Put
 	}
 	s.forget(p)
 	var res fs.Object
-	if old, err := s.f.NewObject(ctx, p); err == nil {
+	if o.Unique {
+		// The name is never reused for other content, so there is no object to
+		// update: asking for it first is a lookup (on some drives a listing of the
+		// folder) that only ever says it is not there.
+		res, err = s.f.Put(ctx, rc, info)
+		if err != nil {
+			return mapErr(err)
+		}
+	} else if old, err := s.f.NewObject(ctx, p); err == nil {
 		err = old.Update(ctx, rc, info)
 		if err != nil {
 			return mapErr(err)
