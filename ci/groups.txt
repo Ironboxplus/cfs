@@ -16,4 +16,5 @@
 # the OpenList tests skip themselves unless CFS_OP_BIN is set
 ./test            bb-serve     0  ^(TestEdge.*|TestBigFile.*|TestServer.*|TestOpenList.*)$
 ./test            bb-dataset   0  ^TestDataset.*$
+./store/rclonestore store    1  ^TestRclonestore.*$
 ./aspect,./internal/testutil  small  0  .
