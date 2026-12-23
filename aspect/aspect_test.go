@@ -340,3 +340,67 @@ func TestRetryPutMatchesUppercaseSHA1(t *testing.T) {
 		t.Fatalf("Put ran %d times, want 1 (should recognise landed upload by case-insensitive SHA1)", base.puts)
 	}
 }
+
+type blockingListStore struct {
+	store.Store
+	mu      sync.Mutex
+	order   []string
+	blockOn string
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingListStore) List(ctx context.Context, dir string) ([]store.Entry, error) {
+	if dir == b.blockOn {
+		close(b.entered)
+		<-b.release
+	}
+	b.mu.Lock()
+	b.order = append(b.order, dir)
+	b.mu.Unlock()
+	return nil, nil
+}
+
+func TestGatePrioritizesForegroundOverBackground(t *testing.T) {
+	bs := &blockingListStore{
+		Store:   testutil.LocalStore(t, t.TempDir()),
+		blockOn: "holder",
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	g := aspect.Gate(bs, aspect.GateOpts{MetaInflight: 1})
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = g.List(context.Background(), "holder")
+	}()
+	<-bs.entered
+
+	// Enqueue 4 background calls behind the single MetaInflight slot.
+	for i := 0; i < 4; i++ {
+		name := fmt.Sprintf("bg-%d", i)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = g.List(aspect.WithBackground(context.Background()), name)
+		}()
+	}
+	time.Sleep(40 * time.Millisecond)
+
+	// Enqueue a foreground call last — it must run before the queued background calls.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = g.List(context.Background(), "fg-interactive")
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	close(bs.release)
+	wg.Wait()
+
+	if len(bs.order) < 2 || bs.order[1] != "fg-interactive" {
+		t.Fatalf("foreground call was not prioritized ahead of queued background calls: order=%v", bs.order)
+	}
+}

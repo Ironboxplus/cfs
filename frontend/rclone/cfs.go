@@ -162,30 +162,32 @@ func init() {
 
 // Options are the backend options.
 type Options struct {
-	Remote          string        `config:"remote"`
-	StateDir        string        `config:"state_dir"`
-	Threshold       fs.SizeSuffix `config:"threshold"`
-	PackMaxBytes    fs.SizeSuffix `config:"pack_max_bytes"`
-	PackMaxFiles    int           `config:"pack_max_files"`
-	Ack             string        `config:"ack"`
-	StageMaxBytes   fs.SizeSuffix `config:"stage_max_bytes"`
-	SealQuiet       fs.Duration   `config:"seal_quiet"`
-	SealMax         fs.Duration   `config:"seal_max"`
-	MetaInflight    int           `config:"meta_inflight"`
-	Transfers       int           `config:"transfers"`
-	ReadTransfers   int           `config:"read_transfers"`
-	ReadBuffer      fs.SizeSuffix `config:"read_buffer"`
-	ReadWindow      fs.SizeSuffix `config:"read_window"`
-	DirCache        fs.Duration   `config:"dir_cache"`
-	LeaseTTL        fs.Duration   `config:"lease_ttl"`
-	LeaseIdle       fs.Duration   `config:"lease_idle"`
-	GCGrace         fs.Duration   `config:"gc_grace"`
-	CheckpointEvery int           `config:"checkpoint_every"`
-	CheckpointBytes fs.SizeSuffix `config:"checkpoint_bytes"`
-	LogBatchAge     fs.Duration   `config:"log_batch_age"`
-	LogBatchMembers int           `config:"log_batch_members"`
-	CleanupSafety   fs.Duration   `config:"cleanup_safety"`
-	Retries         int           `config:"retries"`
+	Remote          string                                `config:"remote"`
+	StateDir        string                                `config:"state_dir"`
+	Threshold       fs.SizeSuffix                         `config:"threshold"`
+	PackMaxBytes    fs.SizeSuffix                         `config:"pack_max_bytes"`
+	PackMaxFiles    int                                   `config:"pack_max_files"`
+	Ack             string                                `config:"ack"`
+	StageMaxBytes   fs.SizeSuffix                         `config:"stage_max_bytes"`
+	SealQuiet       fs.Duration                           `config:"seal_quiet"`
+	SealMax         fs.Duration                           `config:"seal_max"`
+	MetaInflight    int                                   `config:"meta_inflight"`
+	Transfers       int                                   `config:"transfers"`
+	ReadTransfers   int                                   `config:"read_transfers"`
+	ReadBuffer      fs.SizeSuffix                         `config:"read_buffer"`
+	ReadWindow      fs.SizeSuffix                         `config:"read_window"`
+	DirCache        fs.Duration                           `config:"dir_cache"`
+	LeaseTTL        fs.Duration                           `config:"lease_ttl"`
+	LeaseIdle       fs.Duration                           `config:"lease_idle"`
+	GCGrace         fs.Duration                           `config:"gc_grace"`
+	CheckpointEvery int                                   `config:"checkpoint_every"`
+	CheckpointBytes fs.SizeSuffix                         `config:"checkpoint_bytes"`
+	LogBatchAge     fs.Duration                           `config:"log_batch_age"`
+	LogBatchMembers int                                   `config:"log_batch_members"`
+	CleanupSafety   fs.Duration                           `config:"cleanup_safety"`
+	Retries         int                                   `config:"retries"`
+	IsBackground    func(context.Context) bool            `config:"-"`
+	BackgroundCtx   func(context.Context) context.Context `config:"-"`
 }
 
 // A volume must have exactly one instance per process, however often rclone
@@ -302,9 +304,21 @@ func openRef(ctx context.Context, key string, under func() (fs.Fs, error), opt *
 			err = uerr
 		} else {
 			st, meter := aspect.Stack(rclonestore.New(u), aspect.Options{
-				Gate:  aspect.GateOpts{MetaInflight: opt.MetaInflight, Transfers: opt.Transfers, ReadTransfers: opt.ReadTransfers},
+				Gate: aspect.GateOpts{
+					MetaInflight:  opt.MetaInflight,
+					Transfers:     opt.Transfers,
+					ReadTransfers: opt.ReadTransfers,
+					IsBackground:  opt.IsBackground,
+				},
 				Retry: aspect.RetryOpts{Attempts: opt.Retries},
 			})
+			bgCtx := func(base context.Context) context.Context {
+				c := aspect.WithBackground(base)
+				if opt.BackgroundCtx != nil {
+					c = opt.BackgroundCtx(c)
+				}
+				return c
+			}
 			v, verr := core.Open(ctx, st, core.Config{
 				StateDir:        opt.StateDir,
 				Threshold:       int64(opt.Threshold),
@@ -327,6 +341,7 @@ func openRef(ctx context.Context, key string, under func() (fs.Fs, error), opt *
 				LogBatchMembers: opt.LogBatchMembers,
 				CleanupSafety:   time.Duration(opt.CleanupSafety),
 				Logf:            func(f string, a ...any) { fs.Logf(nil, "cfs: "+f, a...) },
+				BackgroundCtx:   bgCtx,
 			})
 			if verr != nil {
 				err = verr

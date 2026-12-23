@@ -236,10 +236,11 @@ func (v *Volume) handBack(force bool) bool {
 }
 
 // follow lets a reader see what the writer has committed since: once the
-// directory cache's time has passed it applies the log segments that are new on
-// the drive. A failure is logged and tried again after the same time.
+// directory cache's time has passed it refreshes asynchronously in the
+// background so foreground Stat/List calls never stall behind cloud log
+// listings. A failure is logged and tried again after the same time.
 func (v *Volume) follow(ctx context.Context) {
-	if !v.ReadOnly() || v.closed.Load() {
+	if !v.ReadOnly() || v.closed.Load() || v.closing.Load() {
 		return
 	}
 	ttl := v.cfg.DirCacheTTL
@@ -247,12 +248,20 @@ func (v *Volume) follow(ctx context.Context) {
 	if !due() || !v.followMu.TryLock() {
 		return
 	}
-	defer v.followMu.Unlock()
 	if !due() {
+		v.followMu.Unlock()
 		return
 	}
 	v.followAt.Store(time.Now().UnixNano())
-	if err := v.Refresh(ctx); err != nil && ctx.Err() == nil {
-		v.logf("cfs: following the writer: %v", err)
+	if !v.goBG(func() {
+		defer v.followMu.Unlock()
+		if !v.ReadOnly() || v.closed.Load() || v.closing.Load() {
+			return
+		}
+		if err := v.Refresh(v.ctx); err != nil && v.ctx.Err() == nil {
+			v.logf("cfs: following the writer: %v", err)
+		}
+	}) {
+		v.followMu.Unlock()
 	}
 }

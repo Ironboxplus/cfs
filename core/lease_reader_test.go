@@ -18,6 +18,7 @@ import (
 	"github.com/Ironboxplus/cfs/aspect"
 	"github.com/Ironboxplus/cfs/core"
 	"github.com/Ironboxplus/cfs/internal/testutil"
+	"github.com/Ironboxplus/cfs/store"
 )
 
 // A volume is a reader until its first change: it takes the lease for that, and
@@ -419,5 +420,72 @@ func TestLeaseConcurrentFirstChangesTakeItOnce(t *testing.T) {
 	}
 	if l, _ := readLeaseFile(t, drive); l.Released || l.Epoch == 0 {
 		t.Errorf("lease on the drive: %+v", l)
+	}
+}
+
+type slowLogListStore struct {
+	store.Store
+	delay   time.Duration
+	armed   atomic.Bool
+	entered chan struct{}
+}
+
+func (s *slowLogListStore) List(ctx context.Context, dir string) ([]store.Entry, error) {
+	if s.armed.Load() && strings.Contains(dir, ".cfs/log") {
+		select {
+		case s.entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-time.After(s.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return s.Store.List(ctx, dir)
+}
+
+// TestLeaseFollowDoesNotBlockStatOrList verifies that an expired DirCacheTTL on
+// a reader volume refreshes asynchronously instead of stalling foreground Stat/List
+// behind slow cloud log listings.
+func TestLeaseFollowDoesNotBlockStatOrList(t *testing.T) {
+	ctx := context.Background()
+	drive := t.TempDir()
+	base := testutil.LocalStore(t, drive)
+	writer, err := core.Open(ctx, base, testutil.FastConfig(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Put(ctx, "hello.txt", strings.NewReader("world"), 5, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close(ctx)
+
+	slow := &slowLogListStore{
+		Store:   base,
+		delay:   600 * time.Millisecond,
+		entered: make(chan struct{}, 4),
+	}
+	cfg := testutil.FastConfig(t.TempDir())
+	cfg.DirCacheTTL = 50 * time.Millisecond
+	reader, err := core.Open(ctx, slow, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close(ctx)
+	slow.armed.Store(true)
+
+	// Wait past DirCacheTTL so the next Stat triggers follow().
+	time.Sleep(80 * time.Millisecond)
+
+	start := time.Now()
+	if _, err := reader.Stat(ctx, "hello.txt"); err != nil {
+		t.Fatalf("Stat failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("foreground Stat blocked for %v waiting on reader follow() log listing, want < 200ms", elapsed)
 	}
 }

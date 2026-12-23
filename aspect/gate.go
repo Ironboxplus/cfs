@@ -33,6 +33,24 @@ func (c Class) String() string {
 	return "transfer"
 }
 
+type bgCtxKey struct{}
+
+// WithBackground marks ctx as bulk background work (such as sync jobs or
+// internal pack/log maintenance). Foreground calls jump ahead of queued
+// background calls when a Gate slot frees up.
+func WithBackground(ctx context.Context) context.Context {
+	return context.WithValue(ctx, bgCtxKey{}, true)
+}
+
+// IsBackground reports whether ctx was marked with WithBackground.
+func IsBackground(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(bgCtxKey{}).(bool)
+	return v
+}
+
 // GateOpts are the in-flight limits. API request rate (QPS) is the business of
 // the layer below (OpenList limit_rate); the gate only bounds concurrency.
 type GateOpts struct {
@@ -43,6 +61,9 @@ type GateOpts struct {
 	// closed, so a slow reader would starve uploads if reads and uploads shared
 	// one limit (JuiceFS keeps max-uploads and max-downloads apart for this reason).
 	ReadTransfers int
+	// IsBackground optionally classifies additional contexts as background work
+	// (for example OpenList's lane.IsBackground) in addition to aspect.WithBackground.
+	IsBackground func(context.Context) bool
 }
 
 func (o *GateOpts) fill() {
@@ -57,33 +78,136 @@ func (o *GateOpts) fill() {
 	}
 }
 
+const backgroundShare = 5
+
+type semWaiter struct {
+	ch      chan struct{}
+	granted bool
+	bg      bool
+}
+
+type prioSem struct {
+	mu       sync.Mutex
+	cap      int
+	used     int
+	fg, bg   []*semWaiter
+	fgStreak int
+}
+
+func newPrioSem(cap int) *prioSem {
+	return &prioSem{cap: cap}
+}
+
+func (s *prioSem) acquire(ctx context.Context, bg bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if s.used < s.cap && len(s.fg) == 0 && len(s.bg) == 0 {
+		s.used++
+		s.mu.Unlock()
+		return nil
+	}
+	w := &semWaiter{ch: make(chan struct{}), bg: bg}
+	if bg {
+		s.bg = append(s.bg, w)
+	} else {
+		s.fg = append(s.fg, w)
+	}
+	s.mu.Unlock()
+
+	select {
+	case <-w.ch:
+		return nil
+	case <-ctx.Done():
+		s.mu.Lock()
+		if w.granted {
+			// A release already transferred a slot to us; release it for the next waiter.
+			s.mu.Unlock()
+			s.release()
+			return ctx.Err()
+		}
+		if bg {
+			s.bg = removeWaiter(s.bg, w)
+		} else {
+			s.fg = removeWaiter(s.fg, w)
+		}
+		s.mu.Unlock()
+		return ctx.Err()
+	}
+}
+
+func removeWaiter(q []*semWaiter, target *semWaiter) []*semWaiter {
+	for i, w := range q {
+		if w == target {
+			copy(q[i:], q[i+1:])
+			q[len(q)-1] = nil
+			return q[:len(q)-1]
+		}
+	}
+	return q
+}
+
+func (s *prioSem) release() {
+	s.mu.Lock()
+	var next *semWaiter
+	switch {
+	case len(s.fg) > 0 && (len(s.bg) == 0 || s.fgStreak < backgroundShare-1):
+		next = s.fg[0]
+		copy(s.fg, s.fg[1:])
+		s.fg[len(s.fg)-1] = nil
+		s.fg = s.fg[:len(s.fg)-1]
+		if len(s.bg) > 0 {
+			s.fgStreak++
+		} else {
+			s.fgStreak = 0
+		}
+	case len(s.bg) > 0:
+		next = s.bg[0]
+		copy(s.bg, s.bg[1:])
+		s.bg[len(s.bg)-1] = nil
+		s.bg = s.bg[:len(s.bg)-1]
+		s.fgStreak = 0
+	default:
+		s.used--
+		s.fgStreak = 0
+	}
+	if next != nil {
+		next.granted = true
+		close(next.ch)
+	}
+	s.mu.Unlock()
+}
+
 type gate struct {
 	store.Store
-	sem [3]chan struct{}
+	sem  [3]*prioSem
+	isBG func(context.Context) bool
 }
 
 // Gate limits the calls reaching s: at most MetaInflight metadata calls and at
 // most Transfers uploads and ReadTransfers open read bodies at a time. An upload
 // holds its slot until the Put returns; a bounded read body holds its slot from
 // Open until the reader is closed (or hits EOF), so those readers must close
-// promptly; a stream (OpenStream) holds it during the call only.
+// promptly; a stream (OpenStream) holds it during the call only. Foreground
+// calls take priority over queued background calls.
 func Gate(s store.Store, o GateOpts) store.Store {
 	o.fill()
-	return &gate{Store: s, sem: [3]chan struct{}{
-		make(chan struct{}, o.MetaInflight), make(chan struct{}, o.Transfers), make(chan struct{}, o.ReadTransfers),
-	}}
-}
-
-func (g *gate) acquire(ctx context.Context, c Class) error {
-	select {
-	case g.sem[c] <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	return &gate{
+		Store: s,
+		sem: [3]*prioSem{
+			newPrioSem(o.MetaInflight), newPrioSem(o.Transfers), newPrioSem(o.ReadTransfers),
+		},
+		isBG: o.IsBackground,
 	}
 }
 
-func (g *gate) release(c Class) { <-g.sem[c] }
+func (g *gate) acquire(ctx context.Context, c Class) error {
+	bg := IsBackground(ctx) || (g.isBG != nil && g.isBG(ctx))
+	return g.sem[c].acquire(ctx, bg)
+}
+
+func (g *gate) release(c Class) { g.sem[c].release() }
 
 func (g *gate) List(ctx context.Context, dir string) ([]store.Entry, error) {
 	if err := g.acquire(ctx, Meta); err != nil {

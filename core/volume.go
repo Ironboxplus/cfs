@@ -176,7 +176,11 @@ func Open(ctx context.Context, st store.Store, cfg Config) (*Volume, error) {
 		rb:       newReadBuffer(cfg.ReadBuffer),
 		stg:      newStager(cfg.StateDir),
 	}
-	v.ctx, v.cancel = context.WithCancel(context.Background())
+	baseCtx := context.Background()
+	if cfg.BackgroundCtx != nil {
+		baseCtx = cfg.BackgroundCtx(baseCtx)
+	}
+	v.ctx, v.cancel = context.WithCancel(baseCtx)
 	if err := os.MkdirAll(filepath.Join(cfg.StateDir, "spool"), 0o755); err != nil {
 		return nil, err
 	}

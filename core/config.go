@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -137,6 +138,11 @@ type Config struct {
 	// Logf receives diagnostics (already free of credentials by construction:
 	// they only contain volume paths). Optional.
 	Logf func(format string, args ...any)
+	// BackgroundCtx optionally decorates the volume's internal background
+	// context (used for pack commits, log flushes, checkpoints, heartbeats, and
+	// reader follow-ups) so lower rate-limiters treat internal maintenance as
+	// background work behind interactive foreground requests.
+	BackgroundCtx func(context.Context) context.Context
 }
 
 func (c *Config) fill() error {
