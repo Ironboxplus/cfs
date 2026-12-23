@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Ironboxplus/cfs/aspect"
 	"github.com/Ironboxplus/cfs/core"
 	"github.com/Ironboxplus/cfs/internal/testutil"
 	"github.com/Ironboxplus/cfs/store"
