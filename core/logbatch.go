@@ -40,6 +40,10 @@ func (v *Volume) logBatched() bool {
 func (v *Volume) noteDeferred(n int) {
 	v.defMu.Lock()
 	v.defMembers += n
+	if v.closing.Load() || v.closed.Load() {
+		v.defMu.Unlock()
+		return
+	}
 	full := v.defMembers >= v.cfg.LogBatchMembers
 	if v.defTimer == nil && !full {
 		v.defTimer = time.AfterFunc(v.cfg.LogBatchAge, v.fireDrain)

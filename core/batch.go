@@ -267,6 +267,12 @@ func (v *Volume) sealLocked(b *batch) {
 		v.commit(b)
 	}) {
 		delete(v.inflight, b)
+		if b.f != nil {
+			b.f.Close()
+		}
+		if b.spool != "" {
+			os.Remove(b.spool)
+		}
 		b.err = ErrClosed
 		close(b.done)
 	}

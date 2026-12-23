@@ -89,14 +89,14 @@ type Volume struct {
 	metaMax   *time.Timer
 	metaFlush sync.Mutex
 
-	dc      *dirCache
-	mc      *memCache
-	wc      *memCache           // read windows of packs
-	packSz  sync.Map            // pack name -> bytes
-	sf      singleflight.Group  // one load per member (pack@off) or read window (pack#n) at a time
-	rb      *semaphore.Weighted // Config.ReadBuffer, in bytes
-	rbUsed  atomic.Int64
-	rbPeak  atomic.Int64
+	dc       *dirCache
+	mc       *memCache
+	wc       *memCache           // read windows of packs
+	packSz   sync.Map            // pack name -> bytes
+	sf       singleflight.Group  // one load per member (pack@off) or read window (pack#n) at a time
+	rb       *semaphore.Weighted // Config.ReadBuffer, in bytes
+	rbUsed   atomic.Int64
+	rbPeak   atomic.Int64
 	segsNew  atomic.Int64 // segments committed since the last checkpoint
 	ckptRun  atomic.Bool
 	ckptOne  sync.Mutex    // one Checkpoint at a time

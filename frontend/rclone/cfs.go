@@ -283,9 +283,20 @@ func openRef(ctx context.Context, key string, under func() (fs.Fs, error), opt *
 		regMu.Unlock()
 
 		var (
-			ref *volRef
-			err error
+			ref     *volRef
+			err     error
+			settled bool
 		)
+		defer func() {
+			if !settled {
+				regMu.Lock()
+				if opening[key] == w {
+					delete(opening, key)
+				}
+				close(w.done)
+				regMu.Unlock()
+			}
+		}()
 		u, uerr := under()
 		if uerr != nil {
 			err = uerr
@@ -331,6 +342,7 @@ func openRef(ctx context.Context, key string, under func() (fs.Fs, error), opt *
 			registerExit()
 			volumes[key] = ref
 		}
+		settled = true
 		close(w.done)
 		regMu.Unlock()
 		return ref, err
