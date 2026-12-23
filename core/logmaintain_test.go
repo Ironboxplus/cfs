@@ -3,10 +3,15 @@ package core_test
 import (
 	"context"
 	"fmt"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/Ironboxplus/cfs/aspect"
 	"github.com/Ironboxplus/cfs/core"
+	"github.com/Ironboxplus/cfs/internal/testutil"
+	"github.com/Ironboxplus/cfs/store"
 )
 
 func writeRounds(t *testing.T, v *core.Volume, want map[string][]byte, prefix string, n int) {
@@ -132,5 +137,193 @@ func TestLogMaintainCleansWhenTheCheckpointUploadFails(t *testing.T) {
 	}
 	if !rep.OK() {
 		t.Fatalf("fsck: %v", rep.Problems)
+	}
+}
+
+type cleanLogHookStore struct {
+	store.Store
+	mu          sync.Mutex
+	removes     []string
+	onLogRemove func(path string)
+}
+
+func (s *cleanLogHookStore) Remove(ctx context.Context, p string) error {
+	if strings.HasPrefix(p, core.CtlDir+"/log/") {
+		s.mu.Lock()
+		s.removes = append(s.removes, p)
+		hook := s.onLogRemove
+		s.mu.Unlock()
+		if hook != nil {
+			hook(p)
+		}
+	}
+	return s.Store.Remove(ctx, p)
+}
+
+func (s *cleanLogHookStore) takeRemoves() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := append([]string(nil), s.removes...)
+	s.removes = nil
+	return out
+}
+
+// Closing a volume or handing back its idle lease writes the checkpoint so the
+// next open stays cheap, but must not synchronously delete old log segments:
+// on a rate-limited cloud drive with hundreds of segments, doing so blocks
+// shutdown or storage reload for tens of minutes.
+func TestLogMaintainCloseAndHandBackSkipOldLogCleanup(t *testing.T) {
+	ctx := context.Background()
+	drive := t.TempDir()
+	state := t.TempDir()
+	v, _ := openCounting(t, drive, state, func(c *core.Config) {
+		c.CheckpointEvery = 100
+		c.CleanupSafety = 150 * time.Millisecond
+	})
+	want := map[string][]byte{}
+	writeRounds(t, v, want, "a", 4)
+	if _, err := v.MaintainLog(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if driveCount(t, drive, "ckpt") != 1 {
+		t.Fatalf("checkpoints after first maintain: %d, want 1", driveCount(t, drive, "ckpt"))
+	}
+	time.Sleep(250 * time.Millisecond)
+
+	// New writes make Close write a checkpoint, while the older checkpoint is
+	// already past CleanupSafety so cleanLog would delete the old segments if
+	// Close called it.
+	writeRounds(t, v, want, "b", 2)
+	segsBeforeClose := driveCount(t, drive, "log")
+	if segsBeforeClose < 4 {
+		t.Fatalf("segments before Close: %d, want >= 4", segsBeforeClose)
+	}
+	if err := v.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := driveCount(t, drive, "ckpt"); got != 2 {
+		t.Fatalf("checkpoints after Close: %d, want 2 (Close must still write a checkpoint)", got)
+	}
+	if got := driveCount(t, drive, "log"); got != segsBeforeClose {
+		t.Fatalf("Close deleted old log segments: %d -> %d, want no cleanup during Close", segsBeforeClose, got)
+	}
+
+	// Idle hand-back follows the same rule: write a checkpoint if needed, skip
+	// deleting old log segments.
+	v2, _ := openCounting(t, drive, state, func(c *core.Config) {
+		c.CheckpointEvery = 100
+		c.CleanupSafety = 150 * time.Millisecond
+		c.LeaseIdle = 250 * time.Millisecond
+	})
+	defer v2.Close(ctx)
+	writeRounds(t, v2, want, "c", 2)
+	segsBeforeHandBack := driveCount(t, drive, "log")
+	waitFor(t, "idle hand-back completes", 10*time.Second, func() bool {
+		return v2.ReadOnly()
+	})
+	if got := driveCount(t, drive, "ckpt"); got != 3 {
+		t.Fatalf("checkpoints after idle hand-back: %d, want 3", got)
+	}
+	if got := driveCount(t, drive, "log"); got != segsBeforeHandBack {
+		t.Fatalf("idle hand-back deleted old log segments: %d -> %d, want no cleanup during hand-back", segsBeforeHandBack, got)
+	}
+
+	// Explicit MaintainLog still cleans the covered segments.
+	rep, err := v2.MaintainLog(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.SegmentsDeleted == 0 {
+		t.Fatalf("explicit MaintainLog deleted 0 segments: %+v", rep)
+	}
+}
+
+// cleanLog stops as soon as its context is canceled instead of hammering every
+// remaining segment, and two concurrent cleanLog calls serialize so they never
+// race to delete the same segments twice.
+func TestLogMaintainCleanLogStopsOnCancelAndSerializesConcurrentRuns(t *testing.T) {
+	ctx := context.Background()
+	drive := t.TempDir()
+	hookSt := &cleanLogHookStore{Store: testutil.LocalStore(t, drive)}
+	opts := aspectOpts()
+	opts.Gate.MetaInflight = 4
+	st, _ := testutil.Stacked(hookSt, opts)
+	cfg := testutil.FastConfig(t.TempDir())
+	cfg.CheckpointEvery = -1
+	cfg.CleanupSafety = 150 * time.Millisecond
+	v, err := core.Open(ctx, st, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close(ctx)
+
+	want := map[string][]byte{}
+	writeRounds(t, v, want, "a", 6)
+	if _, err := v.MaintainLog(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if driveCount(t, drive, "log") < 6 {
+		t.Fatalf("expected >= 6 segments, got %d", driveCount(t, drive, "log"))
+	}
+	time.Sleep(250 * time.Millisecond)
+
+	// 1) Cancellation stops cleanLog right away.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	hookSt.takeRemoves()
+	hookSt.mu.Lock()
+	hookSt.onLogRemove = func(string) { cancel() }
+	hookSt.mu.Unlock()
+	_, _ = v.MaintainLog(cancelCtx)
+	hookSt.mu.Lock()
+	hookSt.onLogRemove = nil
+	hookSt.mu.Unlock()
+	if got := len(hookSt.takeRemoves()); got > 1 {
+		t.Fatalf("cleanLog kept trying segments after ctx cancel: %d Remove calls, want <= 1", got)
+	}
+
+	// 2) Concurrent cleanLog runs serialize and never issue duplicate deletes.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	hookSt.mu.Lock()
+	hookSt.onLogRemove = func(string) {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+	hookSt.mu.Unlock()
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, err := v.MaintainLog(ctx)
+		errs <- err
+	}()
+	<-entered
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, err := v.MaintainLog(ctx)
+		errs <- err
+	}()
+	time.Sleep(150 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent MaintainLog: %v", err)
+		}
+	}
+	removes := hookSt.takeRemoves()
+	seen := map[string]int{}
+	for _, p := range removes {
+		seen[p]++
+		if seen[p] > 1 {
+			t.Fatalf("segment %s was deleted %d times by concurrent cleanLog runs", p, seen[p])
+		}
 	}
 }
