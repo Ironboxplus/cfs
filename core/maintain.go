@@ -216,8 +216,13 @@ func (v *Volume) GC(ctx context.Context) (GCReport, error) {
 // the other through the store's metadata gate. Volumes that are following the
 // writer find a segment missing and start again from the newest checkpoint.
 func (v *Volume) cleanLog(ctx context.Context) (rep cleanReport, err error) {
-	if v.ReadOnly() || v.fenced.Load() {
+	v.cleanMu.Lock()
+	defer v.cleanMu.Unlock()
+	if v.closing.Load() || v.ReadOnly() || v.fenced.Load() {
 		return rep, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return rep, err
 	}
 	cks, err := v.log.ListCheckpoints(ctx)
 	if err != nil {
@@ -238,10 +243,19 @@ func (v *Volume) cleanLog(ctx context.Context) (rep cleanReport, err error) {
 		return rep, err
 	}
 	// One file that won't go must not hold back the rest; the next pass tries it
-	// again.
+	// again. Closing or a canceled context stops the pass right away.
 	for _, s := range segs {
 		if s.Seq <= cks[keep].Seq {
+			if v.closing.Load() {
+				return rep, nil
+			}
+			if err := ctx.Err(); err != nil {
+				return rep, err
+			}
 			if err := v.log.DeleteSegment(ctx, s); err != nil && !isNotFound(err) {
+				if cerr := ctx.Err(); cerr != nil {
+					return rep, cerr
+				}
 				v.logf("cfs: delete log segment %s: %v", s.Name, err)
 				rep.Failed++
 				continue
@@ -250,7 +264,16 @@ func (v *Volume) cleanLog(ctx context.Context) (rep cleanReport, err error) {
 		}
 	}
 	for _, c := range cks[:keep] {
+		if v.closing.Load() {
+			return rep, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return rep, err
+		}
 		if err := v.log.DeleteCheckpoint(ctx, c); err != nil && !isNotFound(err) {
+			if cerr := ctx.Err(); cerr != nil {
+				return rep, cerr
+			}
 			v.logf("cfs: delete checkpoint %s: %v", c.Name, err)
 			rep.Failed++
 			continue

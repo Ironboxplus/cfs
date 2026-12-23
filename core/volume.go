@@ -100,6 +100,7 @@ type Volume struct {
 	segsNew atomic.Int64 // segments committed since the last checkpoint
 	ckptRun atomic.Bool
 	ckptOne sync.Mutex // one Checkpoint at a time
+	cleanMu sync.Mutex // one cleanLog pass at a time
 
 	modeMu    sync.Mutex         // becoming a writer and handing the lease back, one at a time
 	holdMu    sync.RWMutex       // a change holds it shared from start to end; handing back, exclusively
@@ -288,7 +289,11 @@ func (v *Volume) close(ctx context.Context) error {
 	if !v.ReadOnly() && !v.fenced.Load() {
 		keep(v.Flush(ctx))
 		if v.segsNew.Load() > 0 && v.cfg.CheckpointEvery > 0 {
-			keep(v.Checkpoint(ctx))
+			// Write the checkpoint so the next open stays cheap, without
+			// running cleanLog synchronously during Close: deleting hundreds of
+			// old segments on a rate-limited drive would block shutdown/reload.
+			_, _, cerr := v.writeCheckpoint(ctx, false)
+			keep(cerr)
 		}
 		keep(v.releaseLease(ctx))
 	}

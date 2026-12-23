@@ -192,7 +192,7 @@ func (v *Volume) handBack(force bool) bool {
 	// meanwhile keeps the lease.
 	if v.segsNew.Load() > 0 && v.cfg.CheckpointEvery > 0 && idle() {
 		if err := v.Flush(v.ctx); err == nil {
-			if err := v.Checkpoint(v.ctx); err != nil {
+			if _, _, err := v.writeCheckpoint(v.ctx, false); err != nil {
 				v.logf("cfs: checkpoint before handing the lease back: %v", err)
 			}
 		}
