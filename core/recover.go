@@ -221,8 +221,9 @@ func (v *Volume) catchUpOnce(ctx context.Context, listed *[]metalog.Ref) error {
 			}
 			// The newest segment can be the leftover of an upload that was cut
 			// short: it was never verified, so nothing was acknowledged for it.
-			// Anywhere else an unreadable segment is real damage.
-			if i == len(refs)-1 && ctx.Err() == nil {
+			// Only a genuinely corrupt segment (metalog.ErrCorrupt) is discarded;
+			// a transient network/rate-limit error fails replay so the segment stays intact.
+			if i == len(refs)-1 && errors.Is(err, metalog.ErrCorrupt) {
 				v.logf("cfs: ignoring unreadable newest log segment %s (an interrupted upload): %v", ref.Name, err)
 				if !v.ReadOnly() && !v.fenced.Load() {
 					if derr := v.log.DeleteSegment(ctx, ref); derr != nil {
@@ -519,7 +520,13 @@ func (v *Volume) writeCheckpoint(ctx context.Context, onlyIfNew bool) (seq uint6
 	defer os.Remove(tmp)
 	v.structMu.Lock()
 	v.ckptMu.Lock()
-	seq = v.ix.kvUint("next_seq") - 1
+	next := v.ix.kvUint("next_seq")
+	if next <= 1 {
+		v.ckptMu.Unlock()
+		v.structMu.Unlock()
+		return 0, false, nil
+	}
+	seq = next - 1
 	_, err = v.ix.db.Exec("VACUUM INTO ?", tmp)
 	v.ckptMu.Unlock()
 	v.structMu.Unlock()
@@ -540,17 +547,20 @@ func (v *Volume) writeCheckpoint(ctx context.Context, onlyIfNew bool) (seq uint6
 }
 
 func (v *Volume) maybeCheckpoint() {
+	if v.closed.Load() || v.closing.Load() {
+		return
+	}
 	if !v.ckptRun.CompareAndSwap(false, true) {
 		return
 	}
-	v.wg.Add(1)
-	go func() {
-		defer v.wg.Done()
+	if !v.goBG(func() {
 		defer v.ckptRun.Store(false)
 		if err := v.Checkpoint(v.ctx); err != nil && v.ctx.Err() == nil {
 			v.logf("cfs: checkpoint: %v", err)
 		}
-	}()
+	}) {
+		v.ckptRun.Store(false)
+	}
 }
 
 // packReaderAt reads a pack on the drive through ranged requests, so that

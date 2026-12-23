@@ -263,11 +263,13 @@ func (v *Volume) sealLocked(b *batch) {
 	if b.max != nil {
 		b.max.Stop()
 	}
-	v.wg.Add(1)
-	go func() {
-		defer v.wg.Done()
+	if !v.goBG(func() {
 		v.commit(b)
-	}()
+	}) {
+		delete(v.inflight, b)
+		b.err = ErrClosed
+		close(b.done)
+	}
 }
 
 // flushBatches seals the open pack and waits for every pack in commit.
@@ -450,7 +452,7 @@ func (v *Volume) commitInner(b *batch) (err error) {
 	if e.Size != size {
 		return fmt.Errorf("verify pack: drive has %d bytes, uploaded %d", e.Size, size)
 	}
-	if e.SHA1 != "" && e.SHA1 != packSHA {
+	if e.SHA1 != "" && !strings.EqualFold(e.SHA1, packSHA) {
 		return fmt.Errorf("verify pack: drive sha1 %s, uploaded %s", e.SHA1, packSHA)
 	}
 	crash.Point("pack_verified")

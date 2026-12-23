@@ -81,3 +81,60 @@ func TestSharedVolumeIsOneInstance(t *testing.T) {
 		t.Fatal("volume still registered after the last release")
 	}
 }
+
+// Acquiring one volume whose underlying open blocks must not stall Acquire or
+// Lookup of another independent volume key.
+func TestSharedVolumeAcquireDoesNotBlockOtherVolume(t *testing.T) {
+	ctx := context.Background()
+	slowDrive, fastDrive := t.TempDir(), t.TempDir()
+	optSlow, err := cfsrclone.OptionsFrom(configmap.Simple{"state_dir": t.TempDir(), "seal_quiet": "10ms", "seal_max": "100ms"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	optFast, err := cfsrclone.OptionsFrom(configmap.Simple{"state_dir": t.TempDir(), "seal_quiet": "10ms", "seal_max": "100ms"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	slowDone := make(chan error, 1)
+	go func() {
+		s, err := cfsrclone.Acquire(ctx, "test-shared-slow", func() (fs.Fs, error) {
+			close(entered)
+			<-release
+			return fs.NewFs(ctx, slowDrive)
+		}, optSlow)
+		if err == nil {
+			_ = s.Release(ctx)
+		}
+		slowDone <- err
+	}()
+	<-entered
+
+	fastDone := make(chan error, 1)
+	go func() {
+		s, err := cfsrclone.Acquire(ctx, "test-shared-fast", func() (fs.Fs, error) {
+			return fs.NewFs(ctx, fastDrive)
+		}, optFast)
+		if err == nil {
+			_ = s.Release(ctx)
+		}
+		fastDone <- err
+	}()
+
+	select {
+	case err := <-fastDone:
+		close(release)
+		if err != nil {
+			t.Fatalf("fast Acquire failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(release)
+		<-slowDone
+		t.Fatal("fast Acquire blocked behind unrelated slow Acquire")
+	}
+	if err := <-slowDone; err != nil {
+		t.Fatalf("slow Acquire failed: %v", err)
+	}
+}

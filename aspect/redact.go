@@ -10,7 +10,7 @@ import (
 )
 
 var (
-	secretKV    = regexp.MustCompile(`(?i)\b(access_?token|refresh_?token|token|password|passwd|pass|secret|api_?key|sign|signature|authorization|x-amz-signature)(["']?\s*[=:]\s*["']?)[^&\s"',;]+`)
+	secretKV    = regexp.MustCompile(`(?i)([?&]k|\b(?:access_?token|refresh_?token|token|password|passwd|pass|secret|api_?key|sign|signature|authorization|x-amz-signature|x-amz-credential|x-amz-security-token|ossaccesskeyid))(["']?\s*[=:]\s*["']?)[^&\s"',;]+`)
 	bearer      = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+`)
 	urlUserinfo = regexp.MustCompile(`(?i)(://)[^/\s:@]+:[^/\s@]*@`)
 )

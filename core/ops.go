@@ -653,11 +653,14 @@ func (v *Volume) DirMove(ctx context.Context, src, dst string) error {
 // ---- metadata log ----
 
 func (v *Volume) kickMeta() {
-	if v.closed.Load() || v.ReadOnly() {
+	if v.closed.Load() || v.closing.Load() || v.ReadOnly() {
 		return
 	}
 	v.metaMu.Lock()
 	defer v.metaMu.Unlock()
+	if v.closed.Load() || v.closing.Load() {
+		return
+	}
 	if v.metaQuiet == nil {
 		v.metaMax = time.AfterFunc(v.cfg.SealMax, v.fireMeta)
 		v.metaQuiet = time.AfterFunc(v.cfg.SealQuiet, v.fireMeta)
@@ -677,14 +680,17 @@ func (v *Volume) fireMeta() {
 	if v.closed.Load() || v.closing.Load() {
 		return
 	}
-	v.wg.Add(1)
-	go func() {
-		defer v.wg.Done()
-		if err := v.flushMeta(v.ctx); err != nil && !errors.Is(err, ErrClosed) && v.ctx.Err() == nil {
+	v.goBG(func() {
+		if err := v.flushMeta(v.ctx); err != nil && !errors.Is(err, ErrClosed) && v.ctx.Err() == nil && !v.closing.Load() && !v.closed.Load() {
 			v.logf("cfs: metadata log flush: %v (will retry)", err)
-			time.AfterFunc(5*time.Second, v.kickMeta)
+			v.metaMu.Lock()
+			if !v.closing.Load() && !v.closed.Load() && v.metaQuiet == nil {
+				v.metaMax = time.AfterFunc(5*time.Second, v.fireMeta)
+				v.metaQuiet = time.AfterFunc(5*time.Second, v.fireMeta)
+			}
+			v.metaMu.Unlock()
 		}
-	}()
+	})
 }
 
 // flushMeta uploads pending metadata operations as log segments: first the

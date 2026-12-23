@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/Ironboxplus/cfs/internal/crash"
@@ -57,18 +58,16 @@ func (v *Volume) fireDrain() {
 	if v.closed.Load() || v.closing.Load() || v.ReadOnly() {
 		return
 	}
-	v.wg.Add(1)
-	go func() {
-		defer v.wg.Done()
-		if err := v.logDeferred(v.ctx); err != nil && v.ctx.Err() == nil {
+	v.goBG(func() {
+		if err := v.logDeferred(v.ctx); err != nil && v.ctx.Err() == nil && !v.closing.Load() && !v.closed.Load() {
 			v.logf("cfs: writing the log of committed packs: %v (will retry)", err)
 			v.defMu.Lock()
-			if v.defTimer == nil {
+			if !v.closing.Load() && !v.closed.Load() && v.defTimer == nil {
 				v.defTimer = time.AfterFunc(5*time.Second, v.fireDrain)
 			}
 			v.defMu.Unlock()
 		}
-	}()
+	})
 }
 
 type deferredRow struct {
@@ -397,7 +396,7 @@ func (v *Volume) recoverDeferred(ctx context.Context) error {
 	for _, c := range all {
 		e, err := v.st.Stat(ctx, CtlDir+"/packs/"+c.pack)
 		switch {
-		case err == nil && e.Size == c.bytes && (e.SHA1 == "" || c.sha1 == "" || e.SHA1 == c.sha1):
+		case err == nil && e.Size == c.bytes && (e.SHA1 == "" || c.sha1 == "" || strings.EqualFold(e.SHA1, c.sha1)):
 		case err != nil && !isNotFound(err):
 			return fmt.Errorf("cfs: check pack %s of a commit that was not logged: %w", c.pack, err)
 		default:

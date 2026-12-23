@@ -35,6 +35,10 @@ func (v *Volume) touch() { v.changedAt.Store(time.Now().UnixNano()) }
 func (v *Volume) beginWrite(ctx context.Context) (end func(), err error) {
 	for {
 		v.holdMu.RLock()
+		if v.closing.Load() {
+			v.holdMu.RUnlock()
+			return nil, ErrClosed
+		}
 		werr := v.writable()
 		if werr == nil && v.starting.Load() {
 			// Another change is taking the lease and bringing the index up to

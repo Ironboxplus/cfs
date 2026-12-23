@@ -193,12 +193,17 @@ type Options struct {
 var (
 	regMu   sync.Mutex
 	volumes = map[string]*volRef{}
+	opening = map[string]*openWait{}
 	// closing counts the volumes whose last reference is being given up right
 	// now: they are out of volumes, so CloseAll waits for them here. Two
 	// goroutines end a process (rclone clears its Fs cache on one, the exit
 	// handler runs on another) and the process must not exit before the close.
 	closing sync.WaitGroup
 )
+
+type openWait struct {
+	done chan struct{}
+}
 
 type volRef struct {
 	v     *core.Volume
@@ -254,51 +259,82 @@ func OptionsFrom(m configmap.Mapper) (*Options, error) {
 }
 
 // openRef opens the volume for key over under, or returns the one already
-// open, with its reference count raised. Caller holds regMu.
+// open, with its reference count raised. Network/disk I/O in under() and
+// core.Open runs outside regMu so independent volumes do not block each other.
 func openRef(ctx context.Context, key string, under func() (fs.Fs, error), opt *Options) (*volRef, error) {
-	if ref := volumes[key]; ref != nil {
-		ref.refs++
-		return ref, nil
+	for {
+		regMu.Lock()
+		if ref := volumes[key]; ref != nil {
+			ref.refs++
+			regMu.Unlock()
+			return ref, nil
+		}
+		if w := opening[key]; w != nil {
+			regMu.Unlock()
+			select {
+			case <-w.done:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		w := &openWait{done: make(chan struct{})}
+		opening[key] = w
+		regMu.Unlock()
+
+		var (
+			ref *volRef
+			err error
+		)
+		u, uerr := under()
+		if uerr != nil {
+			err = uerr
+		} else {
+			st, meter := aspect.Stack(rclonestore.New(u), aspect.Options{
+				Gate:  aspect.GateOpts{MetaInflight: opt.MetaInflight, Transfers: opt.Transfers, ReadTransfers: opt.ReadTransfers},
+				Retry: aspect.RetryOpts{Attempts: opt.Retries},
+			})
+			v, verr := core.Open(ctx, st, core.Config{
+				StateDir:        opt.StateDir,
+				Threshold:       int64(opt.Threshold),
+				PackMaxBytes:    int64(opt.PackMaxBytes),
+				PackMaxFiles:    opt.PackMaxFiles,
+				Ack:             core.AckMode(opt.Ack),
+				StageMaxBytes:   int64(opt.StageMaxBytes),
+				SealQuiet:       time.Duration(opt.SealQuiet),
+				SealMax:         time.Duration(opt.SealMax),
+				ReadBuffer:      int64(opt.ReadBuffer),
+				ReadWindow:      int64(opt.ReadWindow),
+				Pipeline:        opt.Transfers,
+				DirCacheTTL:     time.Duration(opt.DirCache),
+				LeaseTTL:        time.Duration(opt.LeaseTTL),
+				LeaseIdle:       time.Duration(opt.LeaseIdle),
+				GCGrace:         time.Duration(opt.GCGrace),
+				CheckpointEvery: opt.CheckpointEvery,
+				CheckpointBytes: int64(opt.CheckpointBytes),
+				LogBatchAge:     time.Duration(opt.LogBatchAge),
+				LogBatchMembers: opt.LogBatchMembers,
+				CleanupSafety:   time.Duration(opt.CleanupSafety),
+				Logf:            func(f string, a ...any) { fs.Logf(nil, "cfs: "+f, a...) },
+			})
+			if verr != nil {
+				err = verr
+			} else {
+				ref = &volRef{v: v, meter: meter, key: key, refs: 1}
+			}
+		}
+
+		regMu.Lock()
+		delete(opening, key)
+		if err == nil {
+			startStats(ref)
+			registerExit()
+			volumes[key] = ref
+		}
+		close(w.done)
+		regMu.Unlock()
+		return ref, err
 	}
-	u, err := under()
-	if err != nil {
-		return nil, err
-	}
-	st, meter := aspect.Stack(rclonestore.New(u), aspect.Options{
-		Gate:  aspect.GateOpts{MetaInflight: opt.MetaInflight, Transfers: opt.Transfers, ReadTransfers: opt.ReadTransfers},
-		Retry: aspect.RetryOpts{Attempts: opt.Retries},
-	})
-	v, err := core.Open(ctx, st, core.Config{
-		StateDir:        opt.StateDir,
-		Threshold:       int64(opt.Threshold),
-		PackMaxBytes:    int64(opt.PackMaxBytes),
-		PackMaxFiles:    opt.PackMaxFiles,
-		Ack:             core.AckMode(opt.Ack),
-		StageMaxBytes:   int64(opt.StageMaxBytes),
-		SealQuiet:       time.Duration(opt.SealQuiet),
-		SealMax:         time.Duration(opt.SealMax),
-		ReadBuffer:      int64(opt.ReadBuffer),
-		ReadWindow:      int64(opt.ReadWindow),
-		Pipeline:        opt.Transfers,
-		DirCacheTTL:     time.Duration(opt.DirCache),
-		LeaseTTL:        time.Duration(opt.LeaseTTL),
-		LeaseIdle:       time.Duration(opt.LeaseIdle),
-		GCGrace:         time.Duration(opt.GCGrace),
-		CheckpointEvery: opt.CheckpointEvery,
-		CheckpointBytes: int64(opt.CheckpointBytes),
-		LogBatchAge:     time.Duration(opt.LogBatchAge),
-		LogBatchMembers: opt.LogBatchMembers,
-		CleanupSafety:   time.Duration(opt.CleanupSafety),
-		Logf:            func(f string, a ...any) { fs.Logf(nil, "cfs: "+f, a...) },
-	})
-	if err != nil {
-		return nil, err
-	}
-	ref := &volRef{v: v, meter: meter, key: key, refs: 1}
-	startStats(ref)
-	registerExit()
-	volumes[key] = ref
-	return ref, nil
 }
 
 // NewFs makes an Fs of the cfs backend.
@@ -316,7 +352,6 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	if opt.StateDir == "" {
 		opt.StateDir = defaultStateDir(opt.Remote)
 	}
-	regMu.Lock()
 	ref, err := openRef(ctx, opt.Remote+"\x00"+opt.StateDir, func() (fs.Fs, error) {
 		u, err := cache.Get(ctx, opt.Remote)
 		if err != nil && !errors.Is(err, fs.ErrorIsFile) {
@@ -324,7 +359,6 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		}
 		return u, nil
 	}, opt)
-	regMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -342,8 +376,6 @@ type Shared struct {
 // Acquire returns a reference to the volume registered under key, opening it
 // over under (and with opt) when it is not open yet. under is called only then.
 func Acquire(ctx context.Context, key string, under func() (fs.Fs, error), opt *Options) (*Shared, error) {
-	regMu.Lock()
-	defer regMu.Unlock()
 	ref, err := openRef(ctx, key, under, opt)
 	if err != nil {
 		return nil, err

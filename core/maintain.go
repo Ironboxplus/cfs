@@ -216,9 +216,19 @@ func (v *Volume) GC(ctx context.Context) (GCReport, error) {
 // the other through the store's metadata gate. Volumes that are following the
 // writer find a segment missing and start again from the newest checkpoint.
 func (v *Volume) cleanLog(ctx context.Context) (rep cleanReport, err error) {
-	v.cleanMu.Lock()
-	defer v.cleanMu.Unlock()
-	if v.closing.Load() || v.ReadOnly() || v.fenced.Load() {
+	stopped := func() bool {
+		return v.closing.Load() || v.ReadOnly() || v.fenced.Load()
+	}
+	if stopped() {
+		return rep, nil
+	}
+	select {
+	case v.cleanSem <- struct{}{}:
+		defer func() { <-v.cleanSem }()
+	case <-ctx.Done():
+		return rep, ctx.Err()
+	}
+	if stopped() {
 		return rep, nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -235,7 +245,7 @@ func (v *Volume) cleanLog(ctx context.Context) (rep cleanReport, err error) {
 			break
 		}
 	}
-	if keep < 0 {
+	if keep < 0 || stopped() {
 		return rep, nil
 	}
 	segs, err := v.log.ListSegments(ctx)
@@ -243,10 +253,10 @@ func (v *Volume) cleanLog(ctx context.Context) (rep cleanReport, err error) {
 		return rep, err
 	}
 	// One file that won't go must not hold back the rest; the next pass tries it
-	// again. Closing or a canceled context stops the pass right away.
+	// again. Closing, losing the lease, or a canceled context stops the pass right away.
 	for _, s := range segs {
 		if s.Seq <= cks[keep].Seq {
-			if v.closing.Load() {
+			if stopped() {
 				return rep, nil
 			}
 			if err := ctx.Err(); err != nil {
@@ -264,7 +274,7 @@ func (v *Volume) cleanLog(ctx context.Context) (rep cleanReport, err error) {
 		}
 	}
 	for _, c := range cks[:keep] {
-		if v.closing.Load() {
+		if stopped() {
 			return rep, nil
 		}
 		if err := ctx.Err(); err != nil {

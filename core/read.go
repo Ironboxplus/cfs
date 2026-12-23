@@ -78,7 +78,7 @@ func (v *Volume) Open(ctx context.Context, p string, off, n int64) (io.ReadClose
 			return nil, store.ErrIsDir
 		}
 		end := e.Size
-		if n >= 0 && off+n < end {
+		if n >= 0 && off < end && n < end-off {
 			end = off + n
 		}
 		if off >= end {

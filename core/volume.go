@@ -97,10 +97,13 @@ type Volume struct {
 	rb      *semaphore.Weighted // Config.ReadBuffer, in bytes
 	rbUsed  atomic.Int64
 	rbPeak  atomic.Int64
-	segsNew atomic.Int64 // segments committed since the last checkpoint
-	ckptRun atomic.Bool
-	ckptOne sync.Mutex // one Checkpoint at a time
-	cleanMu sync.Mutex // one cleanLog pass at a time
+	segsNew  atomic.Int64 // segments committed since the last checkpoint
+	ckptRun  atomic.Bool
+	ckptOne  sync.Mutex    // one Checkpoint at a time
+	cleanSem chan struct{} // 1-buffered semaphore serializing cleanLog while respecting ctx.Done()
+
+	bgMu      sync.Mutex // guards bgStopped + wg.Add so timers never race Close's wg.Wait
+	bgStopped bool
 
 	modeMu    sync.Mutex         // becoming a writer and handing the lease back, one at a time
 	holdMu    sync.RWMutex       // a change holds it shared from start to end; handing back, exclusively
@@ -166,6 +169,7 @@ func Open(ctx context.Context, st store.Store, cfg Config) (*Volume, error) {
 		log:      &metalog.Jsonl{St: st, Ctl: CtlDir},
 		inflight: map[*batch]struct{}{},
 		slots:    make(chan struct{}, cfg.Pipeline+1),
+		cleanSem: make(chan struct{}, 1),
 		dc:       newDirCache(cfg.DirCacheTTL),
 		mc:       newMemCache(cfg.MemberCache),
 		wc:       newMemCache(32 << 20),
@@ -274,10 +278,29 @@ func (v *Volume) Close(ctx context.Context) error {
 	return v.closeErr
 }
 
+// goBG starts fn under v.wg unless Close has already begun waiting for
+// background goroutines. Timer callbacks use this so they cannot race wg.Wait.
+func (v *Volume) goBG(fn func()) bool {
+	v.bgMu.Lock()
+	if v.bgStopped {
+		v.bgMu.Unlock()
+		return false
+	}
+	v.wg.Add(1)
+	v.bgMu.Unlock()
+	go func() {
+		defer v.wg.Done()
+		fn()
+	}()
+	return true
+}
+
 func (v *Volume) close(ctx context.Context) error {
 	v.closing.Store(true)
 	v.modeMu.Lock() // a change in the middle of taking the lease, or a hand-back, finishes first
 	v.modeMu.Unlock()
+	v.holdMu.Lock() // wait for in-flight writers before flushing, releasing the lease, and closing the index
+	defer v.holdMu.Unlock()
 	var first error
 	keep := func(err error) {
 		if err != nil && first == nil {
@@ -298,6 +321,9 @@ func (v *Volume) close(ctx context.Context) error {
 		keep(v.releaseLease(ctx))
 	}
 	v.closed.Store(true)
+	v.bgMu.Lock()
+	v.bgStopped = true
+	v.bgMu.Unlock()
 	v.metaMu.Lock()
 	if v.metaQuiet != nil {
 		v.metaQuiet.Stop()
@@ -305,6 +331,12 @@ func (v *Volume) close(ctx context.Context) error {
 		v.metaQuiet, v.metaMax = nil, nil
 	}
 	v.metaMu.Unlock()
+	v.defMu.Lock()
+	if v.defTimer != nil {
+		v.defTimer.Stop()
+		v.defTimer = nil
+	}
+	v.defMu.Unlock()
 	v.cancel()
 	v.wg.Wait()
 	v.abandonBatch()

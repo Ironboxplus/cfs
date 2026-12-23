@@ -281,6 +281,9 @@ func TestRedactScrubsCredentials(t *testing.T) {
 		{"request failed: access_token=ya29.SECRET.value more", "SECRET"},
 		{"Authorization: Bearer eyJhbGciOi.payload.sig", "eyJhbGciOi"},
 		{`{"password":"p4ss w0rd","user":"a"}`, "p4ss"},
+		{"https://cdn.115.com/f?k=115SECRETKEY&t=1234", "115SECRETKEY"},
+		{"https://oss.example.com/a?OSSAccessKeyId=LTAI5tSECRET&Expires=123", "LTAI5tSECRET"},
+		{"https://s3.example.com/a?X-Amz-Credential=AKIASECRET%2F2026&X-Amz-Security-Token=FwoGSECRET", "FwoGSECRET"},
 	} {
 		got := aspect.Scrub(c.in)
 		if strings.Contains(got, c.notWant) {
@@ -289,5 +292,51 @@ func TestRedactScrubsCredentials(t *testing.T) {
 	}
 	if got := aspect.Scrub("plain error: file not found"); got != "plain error: file not found" {
 		t.Errorf("harmless text was changed: %q", got)
+	}
+}
+
+type upperSHA1Store struct {
+	store.Store
+	puts int
+}
+
+func (u *upperSHA1Store) Put(ctx context.Context, p string, src store.Source, o store.PutOpts) error {
+	u.puts++
+	if err := u.Store.Put(ctx, p, src, o); err != nil {
+		return err
+	}
+	return errors.New("connection reset after write")
+}
+
+func (u *upperSHA1Store) Stat(ctx context.Context, p string) (store.Entry, error) {
+	e, err := u.Store.Stat(ctx, p)
+	if err == nil {
+		e.SHA1 = strings.ToUpper(e.SHA1)
+	}
+	return e, err
+}
+
+func (u *upperSHA1Store) Hash(ctx context.Context, p string) (string, error) {
+	h, err := u.Store.Hash(ctx, p)
+	return strings.ToUpper(h), err
+}
+
+func TestRetryPutMatchesUppercaseSHA1(t *testing.T) {
+	ctx := context.Background()
+	base := &upperSHA1Store{Store: testutil.LocalStore(t, t.TempDir())}
+	r := aspect.Retry(base, aspect.RetryOpts{Attempts: 3, Base: time.Millisecond, Max: 5 * time.Millisecond})
+	data := []byte("hello sha1 case")
+	if err := base.Store.Put(ctx, "ref", store.Bytes(data), store.PutOpts{Size: int64(len(data))}); err != nil {
+		t.Fatal(err)
+	}
+	h, err := base.Store.Hash(ctx, "ref")
+	if err != nil || h == "" {
+		t.Fatalf("Hash: %q %v", h, err)
+	}
+	if err := r.Put(ctx, "obj", store.Bytes(data), store.PutOpts{Size: int64(len(data)), SHA1: strings.ToLower(h)}); err != nil {
+		t.Fatalf("Put failed despite matching uppercase SHA1 on drive: %v", err)
+	}
+	if base.puts != 1 {
+		t.Fatalf("Put ran %d times, want 1 (should recognise landed upload by case-insensitive SHA1)", base.puts)
 	}
 }

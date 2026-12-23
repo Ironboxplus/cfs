@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"math/rand/v2"
+	"strings"
 	"time"
 
 	"github.com/Ironboxplus/cfs/store"
@@ -198,7 +199,7 @@ func (r *retry) Put(ctx context.Context, p string, src store.Source, o store.Put
 				if h == "" && o.SHA1 != "" {
 					h, _ = r.Store.Hash(ctx, p)
 				}
-				if (h != "" && h == o.SHA1) || (h == "" && o.Unique) {
+				if (h != "" && strings.EqualFold(h, o.SHA1)) || (h == "" && o.Unique) {
 					return nil
 				}
 			}

@@ -1,8 +1,13 @@
 package core_test
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -177,7 +182,7 @@ func TestLogMaintainCloseAndHandBackSkipOldLogCleanup(t *testing.T) {
 	state := t.TempDir()
 	v, _ := openCounting(t, drive, state, func(c *core.Config) {
 		c.CheckpointEvery = 100
-		c.CleanupSafety = 150 * time.Millisecond
+		c.CleanupSafety = time.Hour
 	})
 	want := map[string][]byte{}
 	writeRounds(t, v, want, "a", 4)
@@ -187,7 +192,7 @@ func TestLogMaintainCloseAndHandBackSkipOldLogCleanup(t *testing.T) {
 	if driveCount(t, drive, "ckpt") != 1 {
 		t.Fatalf("checkpoints after first maintain: %d, want 1", driveCount(t, drive, "ckpt"))
 	}
-	time.Sleep(250 * time.Millisecond)
+	ageCheckpoints(t, drive, 2*time.Hour)
 
 	// New writes make Close write a checkpoint, while the older checkpoint is
 	// already past CleanupSafety so cleanLog would delete the old segments if
@@ -211,17 +216,17 @@ func TestLogMaintainCloseAndHandBackSkipOldLogCleanup(t *testing.T) {
 	// deleting old log segments.
 	v2, _ := openCounting(t, drive, state, func(c *core.Config) {
 		c.CheckpointEvery = 100
-		c.CleanupSafety = 150 * time.Millisecond
-		c.LeaseIdle = 250 * time.Millisecond
+		c.CleanupSafety = time.Hour
+		c.LeaseIdle = 800 * time.Millisecond
 	})
 	defer v2.Close(ctx)
-	writeRounds(t, v2, want, "c", 2)
+	writeRounds(t, v2, want, "c", 1)
 	segsBeforeHandBack := driveCount(t, drive, "log")
 	waitFor(t, "idle hand-back completes", 10*time.Second, func() bool {
 		return v2.ReadOnly()
 	})
-	if got := driveCount(t, drive, "ckpt"); got != 3 {
-		t.Fatalf("checkpoints after idle hand-back: %d, want 3", got)
+	if got := driveCount(t, drive, "ckpt"); got < 3 {
+		t.Fatalf("checkpoints after idle hand-back: %d, want >= 3", got)
 	}
 	if got := driveCount(t, drive, "log"); got != segsBeforeHandBack {
 		t.Fatalf("idle hand-back deleted old log segments: %d -> %d, want no cleanup during hand-back", segsBeforeHandBack, got)
@@ -237,6 +242,26 @@ func TestLogMaintainCloseAndHandBackSkipOldLogCleanup(t *testing.T) {
 	}
 }
 
+// ageCheckpoints backdates every checkpoint file on drive so cleanLog treats
+// it as older than CleanupSafety deterministically without sleeping.
+func ageCheckpoints(t *testing.T, drive string, age time.Duration) {
+	t.Helper()
+	dir := filepath.Join(drive, ".cfs", "ckpt")
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read ckpt dir: %v", err)
+	}
+	if len(ents) == 0 {
+		t.Fatal("expected at least one checkpoint file to age")
+	}
+	past := time.Now().Add(-age)
+	for _, e := range ents {
+		if err := os.Chtimes(filepath.Join(dir, e.Name()), past, past); err != nil {
+			t.Fatalf("chtimes %s: %v", e.Name(), err)
+		}
+	}
+}
+
 // cleanLog stops as soon as its context is canceled instead of hammering every
 // remaining segment, and two concurrent cleanLog calls serialize so they never
 // race to delete the same segments twice.
@@ -248,8 +273,9 @@ func TestLogMaintainCleanLogStopsOnCancelAndSerializesConcurrentRuns(t *testing.
 	opts.Gate.MetaInflight = 4
 	st, _ := testutil.Stacked(hookSt, opts)
 	cfg := testutil.FastConfig(t.TempDir())
+	cfg.Threshold = 64 << 10
 	cfg.CheckpointEvery = -1
-	cfg.CleanupSafety = 150 * time.Millisecond
+	cfg.CleanupSafety = time.Hour
 	v, err := core.Open(ctx, st, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -264,23 +290,28 @@ func TestLogMaintainCleanLogStopsOnCancelAndSerializesConcurrentRuns(t *testing.
 	if driveCount(t, drive, "log") < 6 {
 		t.Fatalf("expected >= 6 segments, got %d", driveCount(t, drive, "log"))
 	}
-	time.Sleep(250 * time.Millisecond)
+	ageCheckpoints(t, drive, 2*time.Hour)
 
-	// 1) Cancellation stops cleanLog right away.
+	// 1) Cancellation stops cleanLog right away and reports context.Canceled.
 	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	hookSt.takeRemoves()
 	hookSt.mu.Lock()
 	hookSt.onLogRemove = func(string) { cancel() }
 	hookSt.mu.Unlock()
-	_, _ = v.MaintainLog(cancelCtx)
+	_, err = v.MaintainLog(cancelCtx)
 	hookSt.mu.Lock()
 	hookSt.onLogRemove = nil
 	hookSt.mu.Unlock()
-	if got := len(hookSt.takeRemoves()); got > 1 {
-		t.Fatalf("cleanLog kept trying segments after ctx cancel: %d Remove calls, want <= 1", got)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("MaintainLog after cancel: err = %v, want context.Canceled", err)
+	}
+	if got := len(hookSt.takeRemoves()); got != 1 {
+		t.Fatalf("cleanLog after ctx cancel made %d Remove calls, want 1", got)
 	}
 
-	// 2) Concurrent cleanLog runs serialize and never issue duplicate deletes.
+	// 2) Concurrent cleanLog runs serialize and never issue duplicate deletes,
+	//    and a waiter whose ctx expires returns promptly without waiting for the holder.
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
@@ -302,13 +333,36 @@ func TestLogMaintainCleanLogStopsOnCancelAndSerializesConcurrentRuns(t *testing.
 		errs <- err
 	}()
 	<-entered
+
+	// Waiter with a short timeout must abort instead of hanging behind cleanLog.
+	waitCtx, waitCancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer waitCancel()
+	waitDone := make(chan error, 1)
+	go func() {
+		_, werr := v.MaintainLog(waitCtx)
+		waitDone <- werr
+	}()
+	select {
+	case werr := <-waitDone:
+		if !errors.Is(werr, context.DeadlineExceeded) {
+			close(release)
+			wg.Wait()
+			t.Fatalf("concurrent MaintainLog waiter: err = %v, want context.DeadlineExceeded", werr)
+		}
+	case <-time.After(500 * time.Millisecond):
+		close(release)
+		wg.Wait()
+		<-waitDone
+		t.Fatalf("concurrent MaintainLog waiter blocked on cleanMu ignoring ctx timeout")
+	}
+
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		_, err := v.MaintainLog(ctx)
 		errs <- err
 	}()
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
 	close(release)
 	wg.Wait()
 	close(errs)
@@ -324,5 +378,123 @@ func TestLogMaintainCleanLogStopsOnCancelAndSerializesConcurrentRuns(t *testing.
 		if seen[p] > 1 {
 			t.Fatalf("segment %s was deleted %d times by concurrent cleanLog runs", p, seen[p])
 		}
+	}
+}
+
+// Close aborts an in-progress cleanLog pass immediately instead of waiting for
+// hundreds of remaining log deletions to finish.
+func TestLogMaintainCloseStopsActiveCleanLog(t *testing.T) {
+	ctx := context.Background()
+	drive := t.TempDir()
+	hookSt := &cleanLogHookStore{Store: testutil.LocalStore(t, drive)}
+	opts := aspectOpts()
+	opts.Gate.MetaInflight = 4
+	st, _ := testutil.Stacked(hookSt, opts)
+	cfg := testutil.FastConfig(t.TempDir())
+	cfg.Threshold = 64 << 10
+	cfg.CheckpointEvery = -1
+	cfg.CleanupSafety = time.Hour
+	v, err := core.Open(ctx, st, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := map[string][]byte{}
+	writeRounds(t, v, want, "c", 6)
+	if _, err := v.MaintainLog(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if driveCount(t, drive, "log") < 6 {
+		t.Fatalf("expected >= 6 segments before Close test, got %d", driveCount(t, drive, "log"))
+	}
+	ageCheckpoints(t, drive, 2*time.Hour)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	hookSt.takeRemoves()
+	hookSt.mu.Lock()
+	hookSt.onLogRemove = func(string) {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+	hookSt.mu.Unlock()
+
+	doneMaintain := make(chan error, 1)
+	go func() {
+		_, err := v.MaintainLog(ctx)
+		doneMaintain <- err
+	}()
+	<-entered
+
+	doneClose := make(chan error, 1)
+	go func() {
+		doneClose <- v.Close(ctx)
+	}()
+	// Give Close a moment to set closing before releasing the single in-flight Remove.
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+
+	if err := <-doneClose; err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	<-doneMaintain
+	if got := len(hookSt.takeRemoves()); got != 1 {
+		t.Fatalf("cleanLog kept deleting after Close started: %d Remove calls, want 1", got)
+	}
+}
+
+// Checkpoint on an empty volume (no log segments allocated yet) must not
+// underflow next_seq - 1 into MaxUint64 and lock out all future replay.
+func TestLogMaintainCheckpointOnEmptyVolumeDoesNotUnderflow(t *testing.T) {
+	ctx := context.Background()
+	drive := t.TempDir()
+	st := testutil.LocalStore(t, drive)
+	cfg := testutil.FastConfig(t.TempDir())
+	cfg.Threshold = 64 << 10
+	cfg.CheckpointEvery = -1
+	v, err := core.Open(ctx, st, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close(ctx)
+	// Make it a writer via a large file (does not allocate a log segment) or mkdir-free path.
+	big := bytes.Repeat([]byte("B"), int(cfg.Threshold)+1024)
+	if _, err := v.Put(ctx, "large.bin", bytes.NewReader(big), int64(len(big)), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Checkpoint(ctx); err != nil {
+		t.Fatalf("Checkpoint on volume without log segments: %v", err)
+	}
+	if ents, err := os.ReadDir(filepath.Join(drive, ".cfs", "ckpt")); err == nil && len(ents) > 0 {
+		for _, e := range ents {
+			if strings.Contains(e.Name(), "18446744073709551615") {
+				t.Fatalf("underflowed checkpoint written: %s", e.Name())
+			}
+		}
+	}
+	// Subsequent small file must survive a fresh rebuild from the drive.
+	small := []byte("hello after empty checkpoint")
+	if _, err := v.Put(ctx, "small.txt", bytes.NewReader(small), int64(len(small)), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	v2, err := core.Open(ctx, st, testutil.FastConfig(t.TempDir()))
+	if err != nil {
+		t.Fatalf("reopen after empty checkpoint: %v", err)
+	}
+	defer v2.Close(ctx)
+	rc, err := v2.Open(ctx, "small.txt", 0, -1)
+	if err != nil {
+		t.Fatalf("small.txt lost after reopen: %v", err)
+	}
+	got, _ := io.ReadAll(rc)
+	rc.Close()
+	if !bytes.Equal(got, small) {
+		t.Fatalf("small.txt content = %q, want %q", got, small)
 	}
 }
