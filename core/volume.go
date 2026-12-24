@@ -777,6 +777,37 @@ func (v *Volume) listStore(ctx context.Context, dir string) (map[string]store.En
 		}
 		return e.ents, nil
 	}
+	c.mu.Unlock()
+	if v.ReadOnly() && dir != "" {
+		// A reader has no ddirs record. Consult the parent's cached listing
+		// before hitting the drive so index-only (small-file) directories
+		// settle in memory instead of costing a cloud lookup each, and so
+		// existing folders are listed top-down (letting backends like
+		// rclonefs reuse folder IDs learned from the parent listing).
+		parentEnts, err := v.listStore(ctx, parentOf(dir))
+		if err != nil {
+			return nil, err
+		}
+		child, ok := parentEnts[path.Base(dir)]
+		if !ok || !child.IsDir {
+			return nil, store.ErrNotFound
+		}
+	}
+	c.mu.Lock()
+	if e, ok := c.m[dir]; ok && time.Since(e.at) < c.ttl {
+		c.mu.Unlock()
+		if e.absent {
+			return nil, store.ErrNotFound
+		}
+		if !v.ReadOnly() && !v.dk.isListed(dir) {
+			ents := make([]store.Entry, 0, len(e.ents))
+			for _, x := range e.ents {
+				ents = append(ents, x)
+			}
+			v.learnFolders(dir, ents)
+		}
+		return e.ents, nil
+	}
 	if f, ok := c.sf[dir]; ok {
 		c.mu.Unlock()
 		select {
@@ -835,6 +866,7 @@ func (c *dirCache) cacheAdd(e store.Entry) {
 	dir, name := splitPath(e.Path)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.gen[dir]++
 	if d, ok := c.m[dir]; ok {
 		n := make(map[string]store.Entry, len(d.ents)+1)
 		for k, v := range d.ents {
@@ -849,6 +881,7 @@ func (c *dirCache) cacheDel(p string) {
 	dir, name := splitPath(p)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.gen[dir]++
 	if d, ok := c.m[dir]; ok {
 		if _, has := d.ents[name]; has {
 			n := make(map[string]store.Entry, len(d.ents))
@@ -1196,6 +1229,7 @@ var _ = sql.ErrNoRows
 func (c *dirCache) nowExists(dir string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.gen[dir]++
 	if d, ok := c.m[dir]; !ok || d.absent {
 		c.m[dir] = &dirEnt{at: time.Now(), ents: map[string]store.Entry{}}
 	}

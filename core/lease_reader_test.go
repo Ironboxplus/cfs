@@ -489,3 +489,76 @@ func TestLeaseFollowDoesNotBlockStatOrList(t *testing.T) {
 		t.Fatalf("foreground Stat blocked for %v waiting on reader follow() log listing, want < 200ms", elapsed)
 	}
 }
+
+// TestLeaseReaderListPrunesAbsentSubtrees verifies that a read-only reader
+// (such as a volume before its first change during a sync check) settles
+// index-only (small-file) directories from the parent's cached drive listing
+// instead of issuing a drive List/Get per nonexistent directory.
+func TestLeaseReaderListPrunesAbsentSubtrees(t *testing.T) {
+	ctx := context.Background()
+	drive := t.TempDir()
+	wcfg := testutil.FastConfig(t.TempDir())
+	wcfg.Threshold = 64 << 10
+	writer, err := core.Open(ctx, testutil.LocalStore(t, drive), wcfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 20; i++ {
+		p := fmt.Sprintf("small%02d/sub/deep/f.txt", i)
+		if _, err := writer.Put(ctx, p, strings.NewReader("tiny"), 4, time.Now()); err != nil {
+			t.Fatalf("put %s: %v", p, err)
+		}
+	}
+	big := randBytes(100 << 10)
+	if _, err := writer.Put(ctx, "big/sub/large.bin", bytes.NewReader(big), int64(len(big)), time.Now()); err != nil {
+		t.Fatalf("put big: %v", err)
+	}
+	if err := writer.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	oc := &opCounter{Store: testutil.LocalStore(t, drive)}
+	rcfg := testutil.FastConfig(t.TempDir())
+	rcfg.DirCacheTTL = time.Minute
+	reader, err := core.Open(ctx, oc, rcfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close(ctx)
+	if !reader.ReadOnly() {
+		t.Fatal("expected fresh volume to start read-only")
+	}
+
+	l0 := oc.folderLists.Load()
+	for i := 0; i < 20; i++ {
+		for _, dir := range []string{
+			fmt.Sprintf("small%02d/sub/deep", i),
+			fmt.Sprintf("small%02d/sub", i),
+			fmt.Sprintf("small%02d", i),
+		} {
+			ents, err := reader.List(ctx, dir)
+			if err != nil || len(ents) != 1 {
+				t.Fatalf("List(%q) = %d entries, %v; want 1, nil", dir, len(ents), err)
+			}
+		}
+		if _, err := reader.Stat(ctx, fmt.Sprintf("small%02d/sub/deep/missing.txt", i)); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("Stat missing under small%02d = %v, want ErrNotFound", i, err)
+		}
+	}
+	for _, dir := range []string{"", "big", "big/sub"} {
+		if _, err := reader.List(ctx, dir); err != nil {
+			t.Fatalf("List(%q): %v", dir, err)
+		}
+	}
+	if st, err := reader.Stat(ctx, "big/sub/large.bin"); err != nil || st.Size != int64(len(big)) {
+		t.Fatalf("Stat big = %+v, %v", st, err)
+	}
+	if !reader.ReadOnly() {
+		t.Fatal("reader unexpectedly took writer lease")
+	}
+	// Only "", "big", and "big/sub" exist on the drive; the 60 index-only
+	// small-file directories must cost 0 drive listings.
+	if got := oc.folderLists.Load() - l0; got > 3 {
+		t.Fatalf("reader made %d folder listings across 63 directories (only 3 on drive), want <= 3", got)
+	}
+}
