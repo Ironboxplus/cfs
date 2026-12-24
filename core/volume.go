@@ -93,6 +93,8 @@ type Volume struct {
 	mc       *memCache
 	wc       *memCache           // read windows of packs
 	packSz   sync.Map            // pack name -> bytes
+	largeMu     sync.Mutex
+	largeFlight map[string]chan struct{}
 	sf       singleflight.Group  // one load per member (pack@off) or read window (pack#n) at a time
 	rb       *semaphore.Weighted // Config.ReadBuffer, in bytes
 	rbUsed   atomic.Int64
@@ -860,6 +862,35 @@ func (c *dirCache) dropTree(p string) {
 	for k := range c.m {
 		if k == p || strings.HasPrefix(k, p+"/") {
 			delete(c.m, k)
+		}
+	}
+}
+
+// lockLargePath serializes concurrent putLarge calls targeting the exact same
+// path so two writers cannot both assume the object is absent on the drive.
+func (v *Volume) lockLargePath(ctx context.Context, p string) (func(), error) {
+	for {
+		v.largeMu.Lock()
+		if v.largeFlight == nil {
+			v.largeFlight = map[string]chan struct{}{}
+		}
+		ch, busy := v.largeFlight[p]
+		if !busy {
+			ch = make(chan struct{})
+			v.largeFlight[p] = ch
+			v.largeMu.Unlock()
+			return func() {
+				v.largeMu.Lock()
+				delete(v.largeFlight, p)
+				close(ch)
+				v.largeMu.Unlock()
+			}, nil
+		}
+		v.largeMu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
 	}
 }

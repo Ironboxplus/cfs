@@ -208,6 +208,18 @@ func (v *Volume) putSmall(ctx context.Context, p string, data []byte, mtime time
 }
 
 func (v *Volume) putLarge(ctx context.Context, p string, r io.Reader, size int64, mtime time.Time, sha1 string, ranged store.RangeOpener) (Entry, error) {
+	unlockLarge, err := v.lockLargePath(ctx, p)
+	if err != nil {
+		return Entry{}, err
+	}
+	defer unlockLarge()
+	big, bigExists, err := v.bigAt(ctx, p)
+	if err != nil {
+		return Entry{}, err
+	}
+	if bigExists && big.IsDir {
+		return Entry{}, store.ErrIsDir
+	}
 	// A small version of the name that is still staged has to be in the log
 	// before this write removes it (below).
 	if err := v.waitConflicts(ctx, func(q string) bool { return q == p }); err != nil {
@@ -240,8 +252,9 @@ func (v *Volume) putLarge(ctx context.Context, p string, r io.Reader, size int64
 	if ranged != nil {
 		src = store.Ranged(ranged) // the stream is left unread, and a retry can read again
 	}
-	if err := v.st.Put(ctx, p, src, store.PutOpts{Size: size, ModTime: mtime, SHA1: sha1, Ranged: ranged}); err != nil {
+	if err := v.st.Put(ctx, p, src, store.PutOpts{Size: size, ModTime: mtime, SHA1: sha1, Absent: !bigExists, Ranged: ranged}); err != nil {
 		v.dc.cacheDel(p)
+		v.dc.forget(parentOf(p))
 		return Entry{}, err
 	}
 	if size < 0 {

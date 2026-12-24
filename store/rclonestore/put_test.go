@@ -66,6 +66,20 @@ func TestRclonestorePutOfAUniqueNameDoesNotLookItUp(t *testing.T) {
 	}
 }
 
+func TestRclonestorePutOfAnAbsentNameDoesNotLookItUp(t *testing.T) {
+	ctx := context.Background()
+	st, f := newLookupStore(t)
+	if err := st.Put(ctx, "dir/new.bin", store.Bytes([]byte("xyz")), store.PutOpts{Size: 3, Absent: true}); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.lookups.Load(); n != 0 {
+		t.Fatalf("a put of an absent name looked the name up %d times", n)
+	}
+	if got := content(t, st, "dir/new.bin"); got != "xyz" {
+		t.Fatalf("content %q", got)
+	}
+}
+
 // A name that may already hold other content is still replaced in place.
 func TestRclonestorePutOverwritesAnExistingName(t *testing.T) {
 	ctx := context.Background()

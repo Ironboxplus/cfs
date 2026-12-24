@@ -68,6 +68,11 @@ type PutOpts struct {
 	// Unique says the name is never reused for different content (packs, log
 	// segments), so an object of the right size is the upload that landed.
 	Unique bool
+	// Absent says no object exists at p before this Put (verified by the
+	// caller while holding the writer lease). The first attempt may skip an
+	// existence lookup and go straight to Put; retries clear Absent in case an
+	// earlier attempt left an object behind.
+	Absent bool
 	// Ranged, if set, reads the same bytes as the Source by range. The Source
 	// then needs not be read at all.
 	Ranged RangeOpener

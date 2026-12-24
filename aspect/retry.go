@@ -182,7 +182,11 @@ func (r *retry) Put(ctx context.Context, p string, src store.Source, o store.Put
 				return err
 			}
 		}
-		err = r.Store.Put(ctx, p, src, o)
+		attemptOpts := o
+		if i > 0 {
+			attemptOpts.Absent = false
+		}
+		err = r.Store.Put(ctx, p, src, attemptOpts)
 		if err == nil {
 			return nil
 		}

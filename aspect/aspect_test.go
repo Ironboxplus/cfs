@@ -404,3 +404,36 @@ func TestGatePrioritizesForegroundOverBackground(t *testing.T) {
 		t.Fatalf("foreground call was not prioritized ahead of queued background calls: order=%v", bs.order)
 	}
 }
+
+type absentRecordStore struct {
+	store.Store
+	mu       sync.Mutex
+	seen     []bool
+	failOnce bool
+}
+
+func (s *absentRecordStore) Put(ctx context.Context, p string, src store.Source, o store.PutOpts) error {
+	s.mu.Lock()
+	s.seen = append(s.seen, o.Absent)
+	fail := s.failOnce
+	s.failOnce = false
+	s.mu.Unlock()
+	if fail {
+		return errors.New("transient upload drop")
+	}
+	return s.Store.Put(ctx, p, src, o)
+}
+
+func TestRetryClearsAbsentAfterFirstAttempt(t *testing.T) {
+	rec := &absentRecordStore{
+		Store:    testutil.LocalStore(t, t.TempDir()),
+		failOnce: true,
+	}
+	st := aspect.Retry(rec, aspect.RetryOpts{Attempts: 3, Base: time.Millisecond, Max: 5 * time.Millisecond})
+	if err := st.Put(context.Background(), "new.bin", store.Bytes([]byte("hello")), store.PutOpts{Size: 5, Absent: true}); err != nil {
+		t.Fatalf("retry Put: %v", err)
+	}
+	if len(rec.seen) != 2 || !rec.seen[0] || rec.seen[1] {
+		t.Fatalf("Absent flags across retry attempts = %v, want [true false]", rec.seen)
+	}
+}

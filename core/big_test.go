@@ -6,11 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -325,3 +327,128 @@ func testBigFileRanged(t *testing.T, mkStore func(t *testing.T, drive string) st
 
 func TestBigFileRangedSourceLocal(t *testing.T)  { testBigFileRanged(t, localStoreFn) }
 func TestBigFileRangedSourceWebDAV(t *testing.T) { testBigFileRanged(t, davStoreFn) }
+
+type putSpyStore struct {
+	store.Store
+	mu          sync.Mutex
+	absentByKey map[string][]bool
+	hook        func(ctx context.Context, p string, src store.Source, o store.PutOpts) (bool, error)
+}
+
+func (s *putSpyStore) Put(ctx context.Context, p string, src store.Source, o store.PutOpts) error {
+	s.mu.Lock()
+	if s.absentByKey == nil {
+		s.absentByKey = map[string][]bool{}
+	}
+	s.absentByKey[p] = append(s.absentByKey[p], o.Absent)
+	h := s.hook
+	s.mu.Unlock()
+	if h != nil {
+		handled, err := h(ctx, p, src, o)
+		if handled {
+			return err
+		}
+	}
+	return s.Store.Put(ctx, p, src, o)
+}
+
+func TestBigFileAbsentFlagAndSerialization(t *testing.T) {
+	ctx := context.Background()
+	base := testutil.LocalStore(t, t.TempDir())
+	spy := &putSpyStore{Store: base}
+	v, _ := bigVolume(t, spy, 4)
+
+	const sz = 128 << 10
+	data1 := bytes.Repeat([]byte("A"), sz)
+	data2 := bytes.Repeat([]byte("B"), sz)
+
+	// 1) Brand-new large file in a new directory passes Absent=true.
+	if _, err := v.Put(ctx, "fresh/big.bin", bytes.NewReader(data1), sz, time.Now()); err != nil {
+		t.Fatalf("first put: %v", err)
+	}
+	// 2) Overwriting the same large file passes Absent=false.
+	if _, err := v.Put(ctx, "fresh/big.bin", bytes.NewReader(data2), sz, time.Now()); err != nil {
+		t.Fatalf("overwrite put: %v", err)
+	}
+	spy.mu.Lock()
+	gotFresh := append([]bool(nil), spy.absentByKey["fresh/big.bin"]...)
+	spy.mu.Unlock()
+	if len(gotFresh) != 2 || !gotFresh[0] || gotFresh[1] {
+		t.Fatalf("fresh/big.bin Absent flags = %v, want [true false]", gotFresh)
+	}
+
+	// 3) Concurrent writes to the exact same path serialize: first sees Absent=true, second sees Absent=false.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	spy.mu.Lock()
+	spy.hook = func(ctx context.Context, p string, src store.Source, o store.PutOpts) (bool, error) {
+		if p == "race/same.bin" && calls.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		return false, nil
+	}
+	spy.mu.Unlock()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, err := v.Put(ctx, "race/same.bin", bytes.NewReader(data1), sz, time.Now())
+		errCh <- err
+	}()
+	<-entered
+	go func() {
+		defer wg.Done()
+		_, err := v.Put(ctx, "race/same.bin", bytes.NewReader(data2), sz, time.Now())
+		errCh <- err
+	}()
+	time.Sleep(30 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("concurrent put: %v", err)
+		}
+	}
+	spy.mu.Lock()
+	gotRace := append([]bool(nil), spy.absentByKey["race/same.bin"]...)
+	spy.mu.Unlock()
+	if len(gotRace) != 2 || !gotRace[0] || gotRace[1] {
+		t.Fatalf("race/same.bin Absent flags = %v, want [true false]", gotRace)
+	}
+
+	// 4) If a Put fails after leaving an orphan on the store, the next retry
+	// forgets parent dirCache, sees the orphan, and passes Absent=false.
+	var failOrphan atomic.Bool
+	failOrphan.Store(true)
+	spy.mu.Lock()
+	spy.hook = func(ctx context.Context, p string, src store.Source, o store.PutOpts) (bool, error) {
+		if p == "orphan/fail.bin" && failOrphan.CompareAndSwap(true, false) {
+			if err := base.Put(ctx, p, src, o); err != nil {
+				return true, err
+			}
+			return true, errors.New("dropped response after commit")
+		}
+		return false, nil
+	}
+	spy.mu.Unlock()
+
+	// Use a non-seekable reader so aspect.Retry does not mask the failure and
+	// the second v.Put exercises putLarge's parent dirCache forget + bigAt check.
+	if _, err := v.Put(ctx, "orphan/fail.bin", struct{ io.Reader }{bytes.NewReader(data1)}, sz, time.Now()); err == nil {
+		t.Fatal("expected first orphan put to fail")
+	}
+	if _, err := v.Put(ctx, "orphan/fail.bin", bytes.NewReader(data2), sz, time.Now()); err != nil {
+		t.Fatalf("retry orphan put: %v", err)
+	}
+	spy.mu.Lock()
+	gotOrphan := append([]bool(nil), spy.absentByKey["orphan/fail.bin"]...)
+	spy.mu.Unlock()
+	if len(gotOrphan) != 2 || !gotOrphan[0] || gotOrphan[1] {
+		t.Fatalf("orphan/fail.bin Absent flags = %v, want [true false]", gotOrphan)
+	}
+}
