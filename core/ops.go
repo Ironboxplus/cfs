@@ -213,6 +213,14 @@ func (v *Volume) putLarge(ctx context.Context, p string, r io.Reader, size int64
 		return Entry{}, err
 	}
 	defer unlockLarge()
+	// A small version of the name that is still staged has to be in the log
+	// before this write removes it (below). Wait before taking structMu.RLock
+	// so DirMove/RemoveAll holding structMu.Lock can never deadlock.
+	if err := v.waitConflicts(ctx, func(q string) bool { return q == p }); err != nil {
+		return Entry{}, err
+	}
+	v.structMu.RLock()
+	defer v.structMu.RUnlock()
 	big, bigExists, err := v.bigAt(ctx, p)
 	if err != nil {
 		return Entry{}, err
@@ -220,13 +228,18 @@ func (v *Volume) putLarge(ctx context.Context, p string, r io.Reader, size int64
 	if bigExists && big.IsDir {
 		return Entry{}, store.ErrIsDir
 	}
-	// A small version of the name that is still staged has to be in the log
-	// before this write removes it (below).
-	if err := v.waitConflicts(ctx, func(q string) bool { return q == p }); err != nil {
+	existed, err := v.mkdirAllStatus(ctx, parentOf(p))
+	if err != nil {
 		return Entry{}, err
 	}
-	if err := v.mkdirAll(ctx, parentOf(p)); err != nil {
-		return Entry{}, err
+	if existed && !bigExists {
+		big, bigExists, err = v.bigAt(ctx, p)
+		if err != nil {
+			return Entry{}, err
+		}
+		if bigExists && big.IsDir {
+			return Entry{}, store.ErrIsDir
+		}
 	}
 	// If a small version of the name exists, the upload makes it obsolete, and
 	// the index has to follow: journal that, so a crash between the upload and
@@ -260,15 +273,18 @@ func (v *Volume) putLarge(ctx context.Context, p string, r io.Reader, size int64
 	if size < 0 {
 		e, err := v.st.Stat(ctx, p)
 		if err != nil {
+			v.dc.forget(parentOf(p))
 			return Entry{}, err
 		}
 		size = e.Size
 	}
 	// A small version of the same name would shadow the new file: log its removal.
 	if _, ok, err := v.ix.get(p); err != nil {
+		v.dc.forget(parentOf(p))
 		return Entry{}, err
 	} else if ok {
 		if err := v.localOp(metalog.Record{Op: metalog.OpDel, Path: p}); err != nil {
+			v.dc.forget(parentOf(p))
 			return Entry{}, err
 		}
 	}
@@ -383,6 +399,11 @@ func (v *Volume) Move(ctx context.Context, src, dst string) error {
 		}
 		return nil
 	}
+	unlockDst, err := v.lockLargePath(ctx, dst)
+	if err != nil {
+		return err
+	}
+	defer unlockDst()
 	if err := v.waitConflicts(ctx, func(q string) bool { return q == src || q == dst }); err != nil {
 		return err
 	}

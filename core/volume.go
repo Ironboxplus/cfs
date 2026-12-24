@@ -93,8 +93,6 @@ type Volume struct {
 	mc       *memCache
 	wc       *memCache           // read windows of packs
 	packSz   sync.Map            // pack name -> bytes
-	largeMu     sync.Mutex
-	largeFlight map[string]chan struct{}
 	sf       singleflight.Group  // one load per member (pack@off) or read window (pack#n) at a time
 	rb       *semaphore.Weighted // Config.ReadBuffer, in bytes
 	rbUsed   atomic.Int64
@@ -103,6 +101,9 @@ type Volume struct {
 	ckptRun  atomic.Bool
 	ckptOne  sync.Mutex    // one Checkpoint at a time
 	cleanSem chan struct{} // 1-buffered semaphore serializing cleanLog while respecting ctx.Done()
+
+	largeMu     sync.Mutex
+	largeFlight map[string]chan struct{}
 
 	bgMu      sync.Mutex // guards bgStopped + wg.Add so timers never race Close's wg.Wait
 	bgStopped bool
@@ -724,10 +725,12 @@ type dirEnt struct {
 }
 
 type dirCache struct {
-	mu  sync.Mutex
-	ttl time.Duration
-	m   map[string]*dirEnt
-	sf  map[string]*dirFlight
+	mu        sync.Mutex
+	ttl       time.Duration
+	m         map[string]*dirEnt
+	sf        map[string]*dirFlight
+	gen       map[string]uint64
+	globalGen uint64
 }
 
 type dirFlight struct {
@@ -737,7 +740,12 @@ type dirFlight struct {
 }
 
 func newDirCache(ttl time.Duration) *dirCache {
-	return &dirCache{ttl: ttl, m: map[string]*dirEnt{}, sf: map[string]*dirFlight{}}
+	return &dirCache{
+		ttl: ttl,
+		m:   map[string]*dirEnt{},
+		sf:  map[string]*dirFlight{},
+		gen: map[string]uint64{},
+	}
 }
 
 // listStore lists dir on the drive through the cache. For the writer a folder
@@ -780,6 +788,8 @@ func (v *Volume) listStore(ctx context.Context, dir string) (map[string]store.En
 	}
 	f := &dirFlight{done: make(chan struct{})}
 	c.sf[dir] = f
+	startDirGen := c.gen[dir]
+	startGlobalGen := c.globalGen
 	c.mu.Unlock()
 
 	ents, err := v.st.List(ctx, dir)
@@ -791,10 +801,13 @@ func (v *Volume) listStore(ctx context.Context, dir string) (map[string]store.En
 	}
 	c.mu.Lock()
 	delete(c.sf, dir)
-	if err == nil {
-		c.m[dir] = &dirEnt{at: time.Now(), ents: m}
-	} else if errors.Is(err, store.ErrNotFound) {
-		c.m[dir] = &dirEnt{at: time.Now(), absent: true}
+	fresh := c.gen[dir] == startDirGen && c.globalGen == startGlobalGen
+	if fresh {
+		if err == nil {
+			c.m[dir] = &dirEnt{at: time.Now(), ents: m}
+		} else if errors.Is(err, store.ErrNotFound) {
+			c.m[dir] = &dirEnt{at: time.Now(), absent: true}
+		}
 	}
 	c.mu.Unlock()
 	if !v.ReadOnly() {
@@ -852,6 +865,7 @@ func (c *dirCache) cacheDel(p string) {
 func (c *dirCache) reset() {
 	c.mu.Lock()
 	c.m = map[string]*dirEnt{}
+	c.globalGen++
 	c.mu.Unlock()
 }
 
@@ -864,6 +878,7 @@ func (c *dirCache) dropTree(p string) {
 			delete(c.m, k)
 		}
 	}
+	c.globalGen++
 }
 
 // lockLargePath serializes concurrent putLarge calls targeting the exact same
@@ -899,29 +914,40 @@ func (v *Volume) lockLargePath(ctx context.Context, p string) (func(), error) {
 // records them. It is for large files only: the other directories of the
 // namespace live in the index.
 func (v *Volume) mkdirAll(ctx context.Context, dir string) error {
+	_, err := v.mkdirAllStatus(ctx, dir)
+	return err
+}
+
+// mkdirAllStatus is mkdirAll, additionally reporting whether any folder along
+// the path already existed on the drive despite not being recorded yet.
+func (v *Volume) mkdirAllStatus(ctx context.Context, dir string) (bool, error) {
 	if dir == "" || v.ix.hasDDir(dir) {
-		return nil
+		return false, nil
 	}
+	existed := false
 	if p := parentOf(dir); p != "" {
-		if err := v.mkdirAll(ctx, p); err != nil {
-			return err
+		pe, err := v.mkdirAllStatus(ctx, p)
+		if err != nil {
+			return false, err
 		}
+		existed = pe
 	}
 	err := v.st.Mkdir(ctx, dir)
 	if err != nil && !errors.Is(err, store.ErrExists) {
-		return err
+		return false, err
 	}
 	if err := v.ix.addDDirs(dir); err != nil {
-		return err
+		return false, err
 	}
 	v.dc.cacheAdd(store.Entry{Path: dir, IsDir: true, ModTime: time.Now()})
 	if err == nil {
 		v.dk.markListed(dir) // made just now: nothing in it
 		v.dc.nowExists(dir)
 	} else {
+		existed = true
 		v.dc.forget(dir) // it was there already, with whatever it holds
 	}
-	return nil
+	return existed, nil
 }
 
 // ---- read-side namespace ----
@@ -1179,5 +1205,6 @@ func (c *dirCache) nowExists(dir string) {
 func (c *dirCache) forget(dir string) {
 	c.mu.Lock()
 	delete(c.m, dir)
+	c.gen[dir]++
 	c.mu.Unlock()
 }
